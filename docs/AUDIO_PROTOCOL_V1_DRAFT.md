@@ -1,6 +1,6 @@
 # HelmetGuard BLE Audio Protocol v1 — implementation draft
 
-Status: alpha02 software implementation. ESP32 code now initializes an I²S/MAX98357A path, validates START_AUDIO, buffers 50 blocks, streams PCM, extends cumulative authorization on consumption, and reports terminal state. This is build/native-test evidence only: no physical amplifier, speaker, encrypted-throughput, or audible-playback bench pass is claimed. `outputReady` means software I²S initialization succeeded, not that wiring was physically verified.
+Status: alpha04 software implementation. ESP32 code now initializes an I²S/MAX98357A path, validates START_AUDIO, buffers 50 blocks, streams PCM, extends cumulative authorization on consumption, and reports terminal state. This is build/native-test evidence only: no physical amplifier, speaker, encrypted-throughput, or audible-playback bench pass is claimed. `outputReady` means software I²S initialization succeeded, not that wiring was physically verified.
 
 ## UUIDs
 
@@ -62,13 +62,14 @@ totalBlocks:u16, blockSamples:u16, totalEncodedBytes:u32,
 startBufferMs:u16, expiryAfterAcceptMs:u16, priority:u8, volume:u8,
 wholeAudioCrc32:u32
 
-Status (14 bytes):
+Status (18 bytes; Android also accepts the legacy 14-byte form):
 version:u8, code:u8, sessionId:u32, expectedSeq:u16,
-authorizedThroughSeq:u16, flags:u8, reserved:u8, crc16:u16
+authorizedThroughSeq:u16, flags:u8, reserved:u8,
+receivedBlocks:u16, submittedBlocks:u16, crc16:u16
 flags bit0=outputReady
 ```
 
-Status codes: `0 IDLE`, `1 OPEN`, `2 INTEGRITY_ERROR`, `3 SESSION_MISMATCH`, `4 SEQUENCE_GAP`, `5 MALFORMED`, `6 CANCELLED`, `7 BUFFERING`, `8 PLAYING`, `9 COMPLETED`, `10 UNDERRUN`, `11 START_REJECTED`. Android claims `PLAYED_CONFIRMED` only after a same-session `COMPLETED`; any terminal ambiguity remains `PLAYBACK_RESULT_UNKNOWN` and is not replayed automatically.
+Status codes: `0 IDLE`, `1 OPEN`, `2 INTEGRITY_ERROR`, `3 SESSION_MISMATCH`, `4 SEQUENCE_GAP`, `5 MALFORMED`, `6 CANCELLED`, `7 BUFFERING`, `8 PLAYING`, `9 COMPLETED`, `10 UNDERRUN`, `11 START_REJECTED`, `12 EXPIRED`. Android claims `PLAYED_CONFIRMED` only after a same-session `COMPLETED`; any terminal ambiguity remains `PLAYBACK_RESULT_UNKNOWN` and is not replayed automatically.
 
 ## Data packet
 
@@ -91,13 +92,15 @@ Fixed overhead is 16 bytes. ATT value max is `negotiatedMtu - 3`; therefore maxi
 - Every utterance has a new non-zero audioId.
 - Receiver accepts only expectedSeq; future blocks return `SEQ_GAP` and are not queued.
 - Duplicates and future blocks are rejected without advancing state; Status repeats the current expectedSeq.
-- App keeps separate fresh-send and retransmit cursors, retains blocks, ignores stale NACKs after a newer expectedSeq, and resends from expectedSeq without rewinding cumulative authorization.
+- App keeps separate fresh-send and retransmit cursors, retains blocks, ignores stale NACKs after a newer expectedSeq, and resends from expectedSeq without rewinding cumulative authorization. Duplicate NACKs in one burst are coalesced, but the same unadvanced gap starts another bounded retry round after 500 ms.
 - Disconnect or new session clears audio state. Old packets cannot resume playback.
 - Expiry is relative: phone checks age before START; helmet counts expiry from START acceptance using its own monotonic clock.
 
 ## Streaming integrity
 
 Each Data packet is checked before decode with CRC16. A whole-audio CRC32 covers the concatenation of encoded ADPCM blocks in sequence order and is checked at the end. Because playback is streamed, final CRC32 cannot protect or retract audio already played; a mismatch is reported as partial/error.
+
+`i2s_write` only submits bytes to a DMA transmit buffer. The submittedBlocks counter counts successful DMA submissions and is not a played-sample counter. Before terminal COMPLETED, the legacy driver path submits nine 256-sample zero buffers (more than the configured eight-buffer DMA ring), then waits for a fresh I2S_EVENT_TX_DONE. This forces the preceding audio out of the ring before normal stop; normal completion never zeroes the tail. Abort uses a generation check and the same I/O mutex to stop/clear DMA. This conservative drain strategy still requires bench verification for the selected SDK/hardware. START volume is applied to PCM before DMA submission (`0` is silence, `100` is unity gain). `expiryAfterAcceptMs` limits receipt of the encoded stream; once all blocks pass CRC, expiry no longer truncates DMA drain.
 
 ## Accident preemption
 

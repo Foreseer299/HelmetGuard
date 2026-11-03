@@ -40,6 +40,7 @@ public:
         expectedCrc32_ = 0;
         rollingCrc32_ = 0xFFFFFFFFU;
         outputReady_ = false;
+        expiryMs_ = 0; startedMs_ = 0; volume_ = 0;
     }
 
     bool open(uint32_t sessionId, bool outputReady) {
@@ -51,13 +52,14 @@ public:
         return true;
     }
 
-    bool start(uint32_t sessionId, uint32_t audioId, const StartAudioView& start) {
+    bool start(uint32_t sessionId, uint32_t audioId, const StartAudioView& start, uint32_t nowMs = 0) {
         if (phase_ != AudioPhase::OPEN || !outputReady_ || sessionId != sessionId_ || audioId == 0) return false;
         if (start.sampleRateHz != kSampleRateHz || start.blockSamples != kBlockSamples ||
             start.channels != 1 || start.codec != 1 || start.totalSamples == 0 || start.totalBlocks == 0 ||
             start.totalEncodedBytes == 0 || start.startBufferMs < kDefaultStartBufferMs ||
             start.expiryAfterAcceptMs < 1000 || start.priority > 100 || start.volume > 100) return false;
         audioId_ = audioId;
+        startedMs_ = nowMs; expiryMs_ = start.expiryAfterAcceptMs; volume_ = start.volume;
         totalBlocks_ = start.totalBlocks;
         totalEncodedBytes_ = start.totalEncodedBytes;
         expectedCrc32_ = start.wholeAudioCrc32;
@@ -106,6 +108,11 @@ public:
         }
     }
 
+    bool expired(uint32_t nowMs) const {
+        return expiryMs_ > 0 && (phase_ == AudioPhase::STARTED || phase_ == AudioPhase::RECEIVING) && static_cast<uint32_t>(nowMs - startedMs_) >= expiryMs_;
+    }
+    uint8_t volume() const { return volume_; }
+
     void cancel() { phase_ = AudioPhase::CANCELLED; }
 
     AudioPhase phase() const { return phase_; }
@@ -132,6 +139,13 @@ private:
     uint32_t expectedCrc32_ = 0;
     uint32_t rollingCrc32_ = 0xFFFFFFFFU;
     bool outputReady_ = false;
+    uint32_t startedMs_ = 0, expiryMs_ = 0;
+    uint8_t volume_ = 0;
 };
+
+inline int16_t applyVolume(int16_t sample, uint8_t volume) {
+    const uint8_t bounded = volume > 100 ? 100 : volume;
+    return static_cast<int16_t>(static_cast<int32_t>(sample) * bounded / 100);
+}
 
 }  // namespace helmetguard::audio

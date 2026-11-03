@@ -16,6 +16,8 @@ import kotlinx.coroutines.launch
 
 data class AnnouncementSettingsSnapshot(
     val enabled: Boolean = false,
+    val mode: String = "PERSONAL",
+    val riderPackages: Set<String> = emptySet(),
     val detail: ContentDetail = ContentDetail.STANDARD,
     val voiceName: String = "",
     val speechRate: Float = 1f,
@@ -31,7 +33,7 @@ data class AnnouncementSettingsSnapshot(
     fun allows(source: AnnouncementSource): Boolean = when (source) {
         AnnouncementSource.CALL -> calls
         AnnouncementSource.SMS -> sms
-        AnnouncementSource.RIDER_APP -> riderApps
+        AnnouncementSource.RIDER_APP -> mode == "RIDER" && riderApps
         AnnouncementSource.UNKNOWN -> false
     }
 
@@ -59,6 +61,8 @@ class AnnouncementSettingsState(preferences: GuardPreferences) {
     val state: StateFlow<AnnouncementSettingsSnapshot> = _state.asStateFlow()
 
     init {
+        scope.launch { preferences.announcementMode.collectLatest { update { copy(mode = it) } } }
+        scope.launch { preferences.riderPackages.collectLatest { update { copy(riderPackages = it) } } }
         scope.launch { preferences.announcementsEnabled.collectLatest { update { copy(enabled = it) } } }
         scope.launch { preferences.announcementDetail.collectLatest { raw -> update { copy(detail = runCatching { ContentDetail.valueOf(raw) }.getOrDefault(ContentDetail.STANDARD)) } } }
         scope.launch { preferences.ttsVoiceName.collectLatest { update { copy(voiceName = it) } } }

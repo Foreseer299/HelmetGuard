@@ -12,6 +12,12 @@ import java.security.SecureRandom
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -36,24 +42,49 @@ class AnnouncementAudioCoordinator(
     private var tts: LocalTtsSynthesizer? = null
     private val random = SecureRandom()
     private var job: Job? = null
+    private var activeJob: Job? = null
+    private var activeAnnouncement: Announcement? = null
 
     fun start() {
         if (job != null) return
         if (tts == null) tts = LocalTtsSynthesizer(appContext)
         job = scope.launch {
             coroutineScope {
-                launch {
-                    ble.hardwareIncidents.collect {
-                        // Removes queued audio writes and places ABORT ahead of normal control traffic.
-                        ble.abortAudioForIncident()
+                val wakeup = Channel<Unit>(Channel.CONFLATED)
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    repository.cancellations.collect { trace ->
+                        if (trace == null || activeAnnouncement?.traceId == trace) {
+                            activeJob?.cancel()
+                            ble.abortAudioForIncident()
+                        }
                     }
                 }
-                launch {
-                    repository.announcements.collect {
-                        while (true) {
-                            val next = repository.poll(SystemClock.elapsedRealtime()) ?: break
-                            process(next)
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    repository.announcements.collect { incoming ->
+                        if (incoming.priority.rank > (activeAnnouncement?.priority?.rank ?: Int.MAX_VALUE)) {
+                            activeJob?.cancel()
+                            ble.abortAudioForIncident()
                         }
+                        wakeup.trySend(Unit)
+                    }
+                }
+                wakeup.trySend(Unit)
+                for (signal in wakeup) {
+                    while (isActive && !repository.safetyBlocked) {
+                        val next = repository.poll(SystemClock.elapsedRealtime()) ?: break
+                        activeAnnouncement = next
+                        activeJob = launch {
+                            try { process(next) }
+                            catch (cancelled: CancellationException) {
+                                log(next, "CANCELLED", "PREEMPTED_OR_REVOKED")
+                                throw cancelled
+                            } catch (error: Exception) {
+                                log(next, "ERROR", error.javaClass.simpleName)
+                            }
+                        }
+                        activeJob?.join()
+                        activeJob = null
+                        activeAnnouncement = null
                     }
                 }
             }
@@ -68,8 +99,10 @@ class AnnouncementAudioCoordinator(
     }
 
     private suspend fun process(announcement: Announcement) {
+        val epoch = repository.epoch
         val config = settings.state.value
-        if (!config.enabled) return log(announcement, "NOT_PLAYED_CONFIRMED", "PROFILE_DISABLED")
+        if (!repository.permits(announcement.traceId, epoch) || SystemClock.elapsedRealtime() >= announcement.expiresAtElapsedMs) return log(announcement, "NOT_PLAYED_CONFIRMED", "EXPIRED_OR_INCIDENT")
+        if (!config.enabled || !config.allows(announcement.source)) return log(announcement, "NOT_PLAYED_CONFIRMED", "PROFILE_DISABLED")
         if (ble.state.value.phase != ConnectionPhase.READY) return log(announcement, "NOT_PLAYED_CONFIRMED", "HELMET_NOT_READY")
         val capabilities = ble.audioCapabilities.value
             ?: return log(announcement, "NOT_PLAYED_CONFIRMED", "AUDIO_CAPABILITIES_UNAVAILABLE")
@@ -87,8 +120,10 @@ class AnnouncementAudioCoordinator(
         }
 
         val synthesizer = tts ?: return log(announcement, "NOT_PLAYED_CONFIRMED", "TTS_UNAVAILABLE")
+        val synthesisStarted = SystemClock.elapsedRealtime()
+        log(announcement, "TTS_STARTED", "LOCAL_SYNTHESIS")
         val pcm = runCatching {
-            withContext(Dispatchers.Main) {
+            withTimeout(15_000) { withContext(Dispatchers.Main) {
                 synthesizer.synthesize(
                     announcement.speechText,
                     config.voiceName.ifBlank { null },
@@ -96,18 +131,24 @@ class AnnouncementAudioCoordinator(
                     config.pitch,
                     HelmetAudioProtocol.SAMPLE_RATE_HZ
                 )
-            }
+            } }
         }.getOrElse {
+            if (it is CancellationException) throw it
             return log(announcement, "NOT_PLAYED_CONFIRMED", "TTS_FAILED")
         }
-        val blocks = ImaAdpcmCodec.encode(pcm).map { it.toByteArray() }
+        currentCoroutineContext().ensureActive()
+        if (!repository.permits(announcement.traceId, epoch) || SystemClock.elapsedRealtime() >= announcement.expiresAtElapsedMs) return log(announcement, "NOT_PLAYED_CONFIRMED", "EXPIRED_OR_INCIDENT")
+        if (!settings.state.value.enabled || !settings.state.value.allows(announcement.source)) return log(announcement, "NOT_PLAYED_CONFIRMED", "SOURCE_DISABLED")
+        log(announcement, "TTS_COMPLETED", "LOCAL_SYNTHESIS", mapOf("durationMs" to SystemClock.elapsedRealtime() - synthesisStarted, "samples" to pcm.size))
+        val blocks = ImaAdpcmCodec.encode(pcm.take(HelmetAudioProtocol.SAMPLE_RATE_HZ * 12).toShortArray()).map { it.toByteArray() }
         if (blocks.isEmpty() || blocks.any { it.size > capabilities.maximumBlockBytes || it.size + HelmetAudioProtocol.DATA_FIXED_OVERHEAD_BYTES > mtu - 3 }) {
             return log(announcement, "NOT_PLAYED_CONFIRMED", "ENCODED_BLOCK_TOO_LARGE")
         }
 
         val sessionId = randomNonZeroU32()
         val audioId = randomNonZeroU32()
-        val outcome = stream(sessionId, audioId, pcm.size, blocks, config.volume)
+        log(announcement, "TRANSFER_STARTED", "BLE_STREAM", mapOf("blocks" to blocks.size, "mtu" to mtu))
+        val outcome = stream(sessionId, audioId, minOf(pcm.size, HelmetAudioProtocol.SAMPLE_RATE_HZ * 12), blocks, config.volume, announcement.expiresAtElapsedMs, announcement.traceId, epoch)
         when (outcome) {
             StreamOutcome.PLAYED_CONFIRMED -> log(
                 announcement,
@@ -130,16 +171,20 @@ class AnnouncementAudioCoordinator(
         audioId: Long,
         totalSamples: Int,
         blocks: List<ByteArray>,
-        volume: Int
+        volume: Int,
+        expiresAt: Long,
+        traceId: String,
+        epoch: Long
     ): StreamOutcome = coroutineScope {
         val cursor = ReliableAudioSendCursor(blocks.size)
-        val statuses = Channel<AudioStatus>(Channel.CONFLATED)
+        val statuses = Channel<AudioStatus>(Channel.UNLIMITED)
         var outputReady = false
         var retryLimitExceeded = false
         var anyPacketQueued = false
-        val statusJob = launch {
+        val statusJob = launch(start = CoroutineStart.UNDISPATCHED) {
             ble.audioStatuses.collect { status ->
                 if (status.sessionId == sessionId) {
+                    diagnostics.log(traceId, "ble", "STREAM_STATUS", "STATUS_${status.code}", metrics = mapOf("stream" to sessionId, "clip" to audioId, "expected" to status.expectedSequence, "authorized" to status.authorizedThrough, "received" to status.receivedBlocks, "submitted" to status.submittedBlocks))
                     outputReady = status.outputReady
                     cursor.updateAuthorization(status.authorizedThrough)
                     if (!cursor.onStatus(status.code, status.expectedSequence)) retryLimitExceeded = true
@@ -148,17 +193,22 @@ class AnnouncementAudioCoordinator(
             }
         }
         try {
+            currentCoroutineContext().ensureActive()
+            if (!repository.permits(traceId, epoch) || SystemClock.elapsedRealtime() >= expiresAt) return@coroutineScope StreamOutcome.NOT_SENT
             if (!ble.openAudioSession(sessionId)) return@coroutineScope StreamOutcome.NOT_SENT
             val opened = withTimeoutOrNull(2_500) { statuses.receive() }
             if (opened == null || !outputReady || opened.code == HelmetAudioProtocol.STATUS_CANCELLED) {
                 return@coroutineScope StreamOutcome.NOT_SENT
             }
+            currentCoroutineContext().ensureActive()
+            if (!repository.permits(traceId, epoch) || SystemClock.elapsedRealtime() >= expiresAt) return@coroutineScope StreamOutcome.NOT_SENT
             val start = HelmetAudioProtocol.startPayload(
                 totalSamples = totalSamples.toLong(),
                 totalBlocks = blocks.size,
                 totalEncodedBytes = blocks.sumOf { it.size }.toLong(),
                 wholeCrc32 = HelmetAudioProtocol.wholeAudioCrc32(blocks),
-                volume = volume
+                volume = volume,
+                expiryAfterAcceptMs = ((totalSamples.toLong() * 1000 / HelmetAudioProtocol.SAMPLE_RATE_HZ) + 10_000).coerceIn(15_000, 60_000).toInt()
             )
             if (!ble.startAudio(sessionId, audioId, start)) return@coroutineScope StreamOutcome.NOT_SENT
 
@@ -167,6 +217,8 @@ class AnnouncementAudioCoordinator(
             while (SystemClock.elapsedRealtime() < deadline) {
                 var claim = cursor.nextClaim()
                 while (claim != null) {
+                    currentCoroutineContext().ensureActive()
+                    if (!repository.permits(traceId, epoch)) throw CancellationException("Incident active")
                     val block = blocks[claim.blockIndex]
                     val flags = if (claim.blockIndex == blocks.lastIndex) 0x01 else 0
                     val packet = HelmetAudioProtocol.encodeDataPacket(sessionId, audioId, claim.sequence, flags, block)
@@ -193,6 +245,7 @@ class AnnouncementAudioCoordinator(
                     HelmetAudioProtocol.STATUS_CANCELLED,
                     HelmetAudioProtocol.STATUS_INTEGRITY_ERROR,
                     HelmetAudioProtocol.STATUS_MALFORMED,
+                    HelmetAudioProtocol.STATUS_EXPIRED,
                     HelmetAudioProtocol.STATUS_START_REJECTED -> {
                         return@coroutineScope if (anyPacketQueued) StreamOutcome.QUEUED_RESULT_UNKNOWN else StreamOutcome.NOT_SENT
                     }
@@ -201,6 +254,8 @@ class AnnouncementAudioCoordinator(
             ble.abortAudio(sessionId, audioId)
             if (anyPacketQueued) StreamOutcome.QUEUED_RESULT_UNKNOWN else StreamOutcome.NOT_SENT
         } finally {
+            // A queued or partly played stream must not survive cancellation of its owning task.
+            if (anyPacketQueued && !currentCoroutineContext().isActive) ble.abortAudio(sessionId, audioId)
             statusJob.cancel()
             statuses.close()
         }

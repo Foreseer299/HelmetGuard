@@ -53,12 +53,22 @@ import com.helmet.guard.domain.RiderEventCategory
 import com.helmet.guard.ui.components.InfoCard
 import com.helmet.guard.ui.components.SectionTitle
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import android.content.pm.ApplicationInfo
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val mode by graph.preferences.announcementMode.collectAsState(initial = "PERSONAL")
+    val selectedPackages by graph.preferences.riderPackages.collectAsState(initial = emptySet())
+    var sourceDialog by remember { mutableStateOf(false) }
+    var installedSources by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    val recent by graph.announcements.lastEvaluation.collectAsState()
     val enabled by graph.preferences.announcementsEnabled.collectAsState(initial = false)
     val detailName by graph.preferences.announcementDetail.collectAsState(initial = ContentDetail.STANDARD.name)
     val selectedVoice by graph.preferences.ttsVoiceName.collectAsState(initial = "")
@@ -82,8 +92,30 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
     }
     DisposableEffect(tts) { onDispose { tts.shutdown() } }
 
+    val listenerConnected by com.helmet.guard.core.notification.HelmetNotificationListener.connected.collectAsState()
     val notificationAccess = NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
 
+    LaunchedEffect(sourceDialog) {
+        if (sourceDialog) installedSources = withContext(Dispatchers.IO) {
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            context.packageManager.queryIntentActivities(intent, 0)
+                .filter { it.activityInfo.packageName != context.packageName && it.activityInfo.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM == 0 }
+                .map { it.activityInfo.packageName to it.loadLabel(context.packageManager).toString() }
+                .distinctBy { it.first }.sortedBy { it.second }
+        }
+    }
+    if (sourceDialog) AlertDialog(
+        onDismissRequest = { sourceDialog = false }, title = { Text("选择骑手接单应用") },
+        text = { LazyColumn {
+            if (installedSources.isEmpty()) item { Text("尚未发现已安装的第三方应用") }
+            items(installedSources.size) { index ->
+                val (pkg, label) = installedSources[index]
+                SettingSwitch(label, pkg, pkg in selectedPackages) { value ->
+                    scope.launch { graph.preferences.setRiderPackageEnabled(pkg, value) }
+                }
+            }
+        } }, confirmButton = { TextButton(onClick = { sourceDialog = false }) { Text("完成") } }
+    )
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("骑行播报") },
@@ -94,7 +126,16 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
             Modifier.padding(padding).padding(horizontal = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            item { Spacer(Modifier.height(4.dp)); SectionTitle("状态", "通知在手机本地处理，不上传正文") }
+            item {
+                Spacer(Modifier.height(4.dp))
+                SectionTitle("使用模式")
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    FilterChip(mode == "PERSONAL", { scope.launch { graph.preferences.setAnnouncementMode("PERSONAL") } }, label = { Text("普通用户") })
+                    FilterChip(mode == "RIDER", { scope.launch { graph.preferences.setAnnouncementMode("RIDER") } }, label = { Text("骑手") })
+                }
+                Text(if (mode == "RIDER") "短信、来电和选定接单应用的工作通知" else "仅处理短信和来电")
+            }
+            item { SectionTitle("状态", "通知在手机本地处理，不上传正文") }
             item {
                 InfoCard {
                     SettingSwitch("启用骑行播报", "仅在守护开启且头盔连接时进入音频队列", enabled) {
@@ -105,24 +146,28 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
                         onClick = { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
                         modifier = Modifier.fillMaxWidth()
                     ) { Icon(Icons.Outlined.Notifications, null); Text(" 打开通知使用权") }
-                    Text("头盔动态语音：协议与编码软件原型已加入；需硬件到货后完成加密BLE与实物播放验收。", style = MaterialTheme.typography.bodyMedium)
+                    Text(if (listenerConnected) "通知监听：运行中" else "通知监听：等待系统连接")
+                    Text("连接状态：${graph.ble.state.collectAsState().value.message}", style = MaterialTheme.typography.bodyMedium)
                 }
             }
 
-            item { SectionTitle("通知来源", "骑手端应用将在后续支持从已安装应用中选择") }
+            item { SectionTitle("通知来源", "只处理你开启的来源") }
             item {
                 InfoCard {
-                    SettingSwitch("来电", "TelephonyCallback 管理生命周期，通知只补充身份", calls) {
+                    SettingSwitch("来电", "接听或挂断后停止待播提醒", calls) {
                         scope.launch { graph.preferences.setAnnouncementSources(it, sms, riderApps) }
                     }
                     SettingSwitch("短信", "验证码和敏感数字默认隐藏", sms) {
                         scope.launch { graph.preferences.setAnnouncementSources(calls, it, riderApps) }
                     }
+                    if (mode == "RIDER") {
+                    OutlinedButton(onClick = { sourceDialog = true }, modifier = Modifier.fillMaxWidth()) { Text("选择接单应用（已选 ${selectedPackages.size} 个）") }
                     SettingSwitch("骑手应用", "仅外卖骑手端：新订单、指派、取消、超时、变更和重要联系", riderApps) {
                         scope.launch { graph.preferences.setAnnouncementSources(calls, sms, it) }
                     }
                     SettingSwitch("播报骑手收益", "默认开启；只播预计收入、配送费、跑腿费、奖励和补贴，其他金额隐藏", riderIncome) {
                         scope.launch { graph.preferences.setAnnounceRiderIncome(it) }
+                    }
                     }
                     SettingSwitch("验证码仅提示", "开启时只提示收到验证码；关闭后验证码通知静音", hideCodes) {
                         scope.launch { graph.preferences.setHideVerificationCodes(it) }
@@ -130,6 +175,7 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
                 }
             }
 
+            if (mode == "RIDER") {
             item { SectionTitle("骑手事件", "每类事件可单独静音；不同订单仍按可靠订单键分别处理") }
             item {
                 InfoCard {
@@ -145,6 +191,7 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
                 }
             }
 
+            }
             item { SectionTitle("内容程度") }
             item {
                 InfoCard {
@@ -211,16 +258,22 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
                     OutlinedButton(
                         onClick = {
                             scope.launch {
+                                try {
                                 val file = graph.diagnosticExporter.export()
                                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
                                 context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
                                     type = "application/zip"; putExtra(Intent.EXTRA_STREAM, uri); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }, "导出 HelmetGuard 诊断"))
+                                } catch (error: Exception) { graph.runtime.postMessage("诊断导出失败，请检查剩余空间或分享应用") }
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) { Icon(Icons.Outlined.Build, null); Text(" 导出脱敏诊断 ZIP") }
                 }
+            }
+            item {
+                SectionTitle("最近处理")
+                Text(recent?.let { "${it.decision} · ${it.reasonCode}" } ?: "暂无处理记录")
             }
             item { Spacer(Modifier.height(28.dp)) }
         }

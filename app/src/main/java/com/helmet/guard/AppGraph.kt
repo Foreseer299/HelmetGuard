@@ -48,15 +48,25 @@ class AppGraph(context: Context) {
     private val appContext = context.applicationContext
     val database = GuardDatabase.create(appContext)
     val diagnostics = DiagnosticLogger(database.logs())
-    val diagnosticExporter = DiagnosticExporter(appContext, database.logs())
     val preferences = GuardPreferences(appContext)
     val announcementSettings = AnnouncementSettingsState(preferences)
     val announcements = AnnouncementRepository()
     val ble = HelmetBleClient(appContext)
+    val diagnosticExporter = DiagnosticExporter(appContext, database.logs(), diagnostics) {
+        val connection = ble.state.value
+        val cap = ble.audioCapabilities.value
+        org.json.JSONObject().apply {
+            put("phase", connection.phase.name); put("mtu", connection.mtu)
+            put("decoderSupported", cap?.decoderSupported); put("outputReady", cap?.outputReady)
+            put("codec", cap?.codec); put("sampleRateHz", cap?.sampleRateHz)
+            put("mode", announcementSettings.state.value.mode)
+            put("safetyBlocked", announcements.safetyBlocked)
+        }.toString()
+    }
     val announcementAudio = AnnouncementAudioCoordinator(appContext, announcements, announcementSettings, ble, diagnostics)
     val companionPairing = CompanionPairing(appContext)
     val detector = AdvancedAccidentDetector()
-    val callSessions = CallSessionCoordinator(announcements)
+    val callSessions = CallSessionCoordinator(announcements) { announcementSettings.state.value.profile() }
     val location = NativeLocationProvider(appContext)
     val sms = SmsPipeline(appContext, database)
     val recorder = TelemetryRecorder(appContext, database.telemetry())

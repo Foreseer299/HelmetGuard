@@ -58,7 +58,8 @@ class MultiSimCallMonitor(
  * Joins Telephony lifecycle with dialer notification identity. A short delay gives the dialer
  * notification time to arrive; if it does not, the safe text is simply “有来电”.
  */
-class CallSessionCoordinator(private val announcements: AnnouncementRepository) {
+class CallSessionCoordinator(private val announcements: AnnouncementRepository,
+    private val profile: () -> com.helmet.guard.domain.AnnouncementProfile = { com.helmet.guard.domain.AnnouncementProfile() }) {
     private data class Session(
         val subscriptionId: Int,
         val traceId: String,
@@ -85,13 +86,15 @@ class CallSessionCoordinator(private val announcements: AnnouncementRepository) 
                 }
             }
             TelephonyManager.CALL_STATE_OFFHOOK,
-            TelephonyManager.CALL_STATE_IDLE -> sessions.remove(subscriptionId)?.emitJob?.cancel()
+            TelephonyManager.CALL_STATE_IDLE -> sessions.remove(subscriptionId)?.let { it.emitJob?.cancel(); announcements.revoke(it.traceId) }
         }
     }
 
     @Synchronized
     fun onDialerNotification(event: NotificationEvent) {
-        val session = sessions.values.maxByOrNull { it.startedElapsedMs } ?: return
+        val candidates = sessions.values.filter { event.receivedElapsedMs - it.startedElapsedMs in -1_000L..5_000L }
+        if (candidates.size != 1) { candidates.forEach { it.identity = null }; return }
+        val session = candidates.single()
         if (event.receivedElapsedMs - session.startedElapsedMs !in -1_000L..5_000L) return
         session.identity = extractIdentity(event)
     }
@@ -117,7 +120,7 @@ class CallSessionCoordinator(private val announcements: AnnouncementRepository) 
                 isGroupSummary = false,
                 isOngoing = false,
                 source = AnnouncementSource.CALL
-            )
+            ), profile()
         )
     }
 

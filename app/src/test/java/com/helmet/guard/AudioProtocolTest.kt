@@ -183,5 +183,19 @@ class AudioProtocolTest {
         assertEquals(0x29B1, Crc16Ccitt.compute("123456789".toByteArray()))
     }
 
+    @Test fun repeatedRealGapRetriesAfterCooldownAndEventuallyStops() {
+        var now = 0L
+        val cursor = ReliableAudioSendCursor(10, 3) { now }
+        cursor.updateAuthorization(9)
+        repeat(10) { assertNotNull(cursor.nextClaim()) }
+        repeat(3) {
+            assertTrue(cursor.onStatus(HelmetAudioProtocol.STATUS_SEQUENCE_GAP, 0))
+            repeat(10) { assertNotNull(cursor.nextClaim()) }
+            assertNull(cursor.nextClaim())
+            now += 501
+        }
+        assertFalse(cursor.onStatus(HelmetAudioProtocol.STATUS_SEQUENCE_GAP, 0))
+    }
+
     private fun hex(value: String): ByteArray = value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 }

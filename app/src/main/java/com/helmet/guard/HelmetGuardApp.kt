@@ -12,6 +12,23 @@ class HelmetGuardApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            runCatching {
+                // Exception messages can contain notification contents. Store classes/frames only.
+                val lines = buildString {
+                    var cause: Throwable? = error
+                    val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Throwable, Boolean>())
+                    while (cause != null && seen.add(cause)) {
+                        appendLine(cause.javaClass.name)
+                        cause.stackTrace.forEach { appendLine("  at $it") }
+                        cause = cause.cause
+                    }
+                }
+                java.io.File(filesDir, "last-crash-redacted.txt").writeText(lines.take(64_000))
+            }
+            previous?.uncaughtException(thread, error)
+        }
         GuardNotifications.createChannels(this)
         cleanupStaleSensitiveFiles()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { graph.diagnostics.prune() }

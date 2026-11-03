@@ -359,7 +359,10 @@ class HelmetBleClient(private val context: Context) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     reconnectAttempt = 0
                     _state.value = _state.value.copy(phase = ConnectionPhase.NEGOTIATING, message = "正在协商通信参数")
-                    if (!callbackGatt.requestMtu(HelmetProtocol.DESIRED_MTU)) discover(callbackGatt)
+                    if (!callbackGatt.requestMtu(HelmetProtocol.DESIRED_MTU)) {
+                        _state.value = _state.value.copy(mtu = 23)
+                        discover(callbackGatt)
+                    }
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> handleDisconnect(callbackGatt, "头盔连接已断开")
             }
@@ -368,7 +371,7 @@ class HelmetBleClient(private val context: Context) {
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(callbackGatt: BluetoothGatt, mtu: Int, status: Int) {
             if (callbackGatt !== gatt) return
-            _state.value = _state.value.copy(mtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else null)
+            _state.value = _state.value.copy(mtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23)
             discover(callbackGatt)
         }
 

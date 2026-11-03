@@ -15,6 +15,8 @@ import com.helmet.guard.appGraph
  * privacy policy; raw notification bodies are never persisted by this service.
  */
 class HelmetNotificationListener : NotificationListenerService() {
+    override fun onListenerConnected() { super.onListenerConnected(); connected.value = true }
+    override fun onListenerDisconnected() { connected.value = false; super.onListenerDisconnected() }
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val item = sbn ?: return
         val notification = item.notification ?: return
@@ -63,12 +65,13 @@ class HelmetNotificationListener : NotificationListenerService() {
             callPackages = setOfNotNull(dialer),
             // Defaults are intentionally conservative. The 2.2 UI will let the user select the
             // actual rider apps installed on the phone; package names differ by platform/region.
-            riderPackages = DEFAULT_RIDER_PACKAGES,
+            riderPackages = appGraph.announcementSettings.state.value.riderPackages,
             ownPackages = setOf(packageName, "com.helmet.guard", "com.helmet.guard.debug")
         )
     }
 
     companion object {
+        val connected = kotlinx.coroutines.flow.MutableStateFlow(false)
         val DEFAULT_RIDER_PACKAGES = setOf(
             // Known rider-side package only. Consumer shopping/takeaway apps are deliberately absent.
             "com.sankuai.meituan.dispatch.homebrew"

@@ -28,6 +28,8 @@ class GuardPreferences(private val context: Context) {
         val onboardingComplete = booleanPreferencesKey("onboarding_complete")
         val lastHeartbeat = longPreferencesKey("last_service_heartbeat")
         val announcementsEnabled = booleanPreferencesKey("announcements_enabled")
+        val announcementMode = stringPreferencesKey("announcement_mode")
+        val riderPackages = stringSetPreferencesKey("announcement_rider_packages")
         val announcementDetail = stringPreferencesKey("announcement_detail")
         val ttsVoiceName = stringPreferencesKey("tts_voice_name")
         val ttsSpeechRate = floatPreferencesKey("tts_speech_rate")
@@ -52,6 +54,8 @@ class GuardPreferences(private val context: Context) {
     val oemSetupConfirmed: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.oemSetupConfirmed] ?: false }
     val onboardingComplete: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.onboardingComplete] ?: false }
     val lastServiceHeartbeat: Flow<Long> = context.guardDataStore.data.map { it[Keys.lastHeartbeat] ?: 0L }
+    val announcementMode: Flow<String> = context.guardDataStore.data.map { it[Keys.announcementMode] ?: "PERSONAL" }
+    val riderPackages: Flow<Set<String>> = context.guardDataStore.data.map { it[Keys.riderPackages] ?: emptySet() }
     val announcementsEnabled: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.announcementsEnabled] ?: false }
     val announcementDetail: Flow<String> = context.guardDataStore.data.map { it[Keys.announcementDetail] ?: "STANDARD" }
     val ttsVoiceName: Flow<String> = context.guardDataStore.data.map { it[Keys.ttsVoiceName] ?: "" }
@@ -75,6 +79,12 @@ class GuardPreferences(private val context: Context) {
     }
     suspend fun setOemSetupConfirmed(value: Boolean) = context.guardDataStore.edit { it[Keys.oemSetupConfirmed] = value }
     suspend fun setOnboardingComplete(value: Boolean) = context.guardDataStore.edit { it[Keys.onboardingComplete] = value }
+    suspend fun setAnnouncementMode(value: String) = context.guardDataStore.edit { it[Keys.announcementMode] = if (value == "RIDER") "RIDER" else "PERSONAL" }
+    suspend fun setRiderPackageEnabled(packageName: String, enabled: Boolean) = context.guardDataStore.edit { prefs ->
+        val packages = (prefs[Keys.riderPackages] ?: emptySet()).toMutableSet()
+        if (enabled) packages.add(packageName) else packages.remove(packageName)
+        prefs[Keys.riderPackages] = packages
+    }
     suspend fun setAnnouncementsEnabled(value: Boolean) = context.guardDataStore.edit { it[Keys.announcementsEnabled] = value }
     suspend fun setAnnouncementDetail(value: String) = context.guardDataStore.edit { it[Keys.announcementDetail] = value }
     suspend fun setTtsVoiceName(value: String) = context.guardDataStore.edit { it[Keys.ttsVoiceName] = value }

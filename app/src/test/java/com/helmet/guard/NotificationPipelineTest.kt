@@ -189,6 +189,18 @@ class NotificationPipelineTest {
         assertNull(NotificationNormalizer.normalize(raw("self", "标题", "正文", 7_000, packageName = "com.helmet.guard"), config))
     }
 
+    @Test fun safetyEpochRejectsLateResultsEvenAfterIncidentEnds() {
+        val repo = com.helmet.guard.core.notification.AnnouncementRepository()
+        val epoch = repo.epoch
+        assertTrue(repo.permits("old", epoch))
+        repo.setSafetyBlocked(true)
+        repo.setSafetyBlocked(false)
+        assertFalse(repo.permits("old", epoch))
+        assertTrue(repo.permits("new", repo.epoch))
+        repo.revoke("new")
+        assertFalse(repo.permits("new", repo.epoch))
+    }
+
     private fun normalize(title: String, text: String, elapsed: Long) =
         NotificationNormalizer.normalize(raw("key-$elapsed", title, text, elapsed), config)!!
 

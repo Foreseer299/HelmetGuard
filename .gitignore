@@ -62,3 +62,6 @@ Thumbs.db
 # Local environment shortcut & internal docs
 gradle.bat
 final_report.md
+
+# Local verification artifacts
+evidence/

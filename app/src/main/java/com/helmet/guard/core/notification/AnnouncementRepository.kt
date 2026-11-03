@@ -23,9 +23,29 @@ class AnnouncementRepository {
     private val _lastEvaluation = MutableStateFlow<AnnouncementEvaluation?>(null)
     val lastEvaluation: StateFlow<AnnouncementEvaluation?> = _lastEvaluation.asStateFlow()
     private val scheduler = AnnouncementScheduler()
+    private val _cancellations = MutableSharedFlow<String?>(extraBufferCapacity = 32)
+    val cancellations = _cancellations.asSharedFlow()
+    @Volatile var epoch: Long = 0
+        private set
+    private val revoked = linkedSetOf<String>()
+    @Synchronized fun permits(traceId: String, startedEpoch: Long): Boolean = !safetyBlocked && epoch == startedEpoch && traceId !in revoked
+    @Volatile var safetyBlocked: Boolean = false
+        private set
+
+    @Synchronized
+    fun setSafetyBlocked(blocked: Boolean) {
+        safetyBlocked = blocked
+        if (blocked) { epoch++; scheduler.clear(); _cancellations.tryEmit(null) }
+    }
+
+    @Synchronized
+    fun revoke(traceId: String) {
+        revoked.add(traceId); if (revoked.size > 1024) revoked.remove(revoked.first())
+        scheduler.revoke(traceId); _cancellations.tryEmit(traceId) }
 
     @Synchronized
     fun submit(event: NotificationEvent, profile: AnnouncementProfile = AnnouncementProfile()): AnnouncementEvaluation {
+        if (safetyBlocked) return AnnouncementEvaluation(AnnouncementDecision.FILTERED, "INCIDENT_ACTIVE")
         val evaluated = AnnouncementPolicy.evaluate(event, profile)
         val announcement = evaluated.announcement
         val result = if (announcement != null) scheduler.enqueue(announcement, event.receivedElapsedMs) else evaluated
@@ -88,6 +108,9 @@ class AnnouncementScheduler(
         prune(nowElapsedMs)
         return queue.poll()
     }
+
+    @Synchronized
+    fun revoke(traceId: String) { queue.removeIf { it.traceId == traceId } }
 
     @Synchronized
     fun clear() {

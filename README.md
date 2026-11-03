@@ -1,3 +1,5 @@
+> 当前接手版本：**2.2.0-alpha04**。功能及安装说明见 [alpha04发布说明](docs/RELEASE_2.2_ALPHA04.md)，验证证据见 [测试记录](docs/TEST_RESULTS_ALPHA04.md)，手机/硬件联调见 [联调指南](docs/PHONE_AND_HELMET_TEST_GUIDE.md)。下方保留2.1基线说明。
+
 # HelmetGuard 2.2.0-alpha01
 
 面向 **ESP32-S3 + MPU6050 智能头盔**的 Android 安全应用。从 2.0 起项目采用全新架构，不依赖旧版实现，也不依赖 Google Play 服务；重点适配华为 **HarmonyOS 4** 及国内 Android ROM。

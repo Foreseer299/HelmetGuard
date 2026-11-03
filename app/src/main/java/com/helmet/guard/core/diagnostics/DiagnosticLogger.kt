@@ -15,11 +15,24 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 
 /** Structured redacted logger. Callers must pass codes/metrics, never notification body or audio. */
 class DiagnosticLogger(private val dao: LogDao) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val writes = Channel<suspend () -> Unit>(1024)
+    init {
+        scope.launch {
+            var count = 0
+            for (write in writes) {
+                runCatching { write() }
+                if (++count % 128 == 0) runCatching { prune() }
+            }
+        }
+    }
+    suspend fun flush() { val done = CompletableDeferred<Unit>(); writes.send { done.complete(Unit) }; done.await() }
 
     fun newTraceId(): String = UUID.randomUUID().toString()
 
@@ -44,9 +57,8 @@ class DiagnosticLogger(private val dao: LogDao) {
                 append(';').append(token(key)).append('=').append(token(value?.toString().orEmpty()))
             }
         }
-        scope.launch {
-            runCatching { dao.insert(SystemLogEntity(timestampMs = System.currentTimeMillis(), level = level, category = component, message = message)) }
-        }
+        val entity = SystemLogEntity(timestampMs = System.currentTimeMillis(), level = level, category = component, message = message)
+        writes.trySend { dao.insert(entity) }
     }
 
     suspend fun prune(nowMs: Long = System.currentTimeMillis()) = withContext(Dispatchers.IO) {
@@ -61,11 +73,12 @@ class DiagnosticLogger(private val dao: LogDao) {
     }
 }
 
-class DiagnosticExporter(private val context: Context, private val dao: LogDao) {
+class DiagnosticExporter(private val context: Context, private val dao: LogDao, private val logger: DiagnosticLogger, private val snapshot: () -> String) {
     suspend fun export(): File = withContext(Dispatchers.IO) {
         val outputDir = File(context.cacheDir, "exports").apply { mkdirs() }
         outputDir.listFiles()?.filter { it.name.startsWith("helmetguard-diagnostics-") }?.forEach { it.delete() }
         val output = File(outputDir, "helmetguard-diagnostics-${System.currentTimeMillis()}.zip")
+        logger.flush()
         val rows = dao.recentForExport()
         ZipOutputStream(FileOutputStream(output)).use { zip ->
             zip.putText("diagnostic-manifest.json", """{"schema":1,"redacted":true,"containsNotificationBody":false,"containsAudio":false}""")
@@ -77,6 +90,9 @@ class DiagnosticExporter(private val context: Context, private val dao: LogDao) 
                 """{"timeMs":${row.timestampMs},"level":"${safe(row.level)}","component":"${safe(row.category)}","data":"${safe(row.message)}"}"""
             }
             zip.putText("events.ndjson", events)
+            zip.putText("ble-firmware-status.json", snapshot())
+            val crash = File(context.filesDir, "last-crash-redacted.txt")
+            if (crash.exists()) zip.putText("crash/last-crash.txt", crash.readText().take(64_000))
             zip.putText("README.txt", "HelmetGuard diagnostics. Notification bodies, names, phone numbers, addresses, pairing secrets and audio are intentionally excluded.\n")
         }
         output

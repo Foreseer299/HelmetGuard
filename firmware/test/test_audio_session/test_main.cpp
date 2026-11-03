@@ -93,8 +93,25 @@ void test_bad_whole_crc_is_only_final_integrity_failure() {
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(AudioPhase::ERROR), static_cast<uint8_t>(state.phase()));
 }
 
+void test_volume_zero_unity_and_clamp() {
+    TEST_ASSERT_EQUAL_INT16(0, applyVolume(-32768, 0));
+    TEST_ASSERT_EQUAL_INT16(-32768, applyVolume(-32768, 100));
+    TEST_ASSERT_EQUAL_INT16(32767, applyVolume(32767, 255));
+    TEST_ASSERT_EQUAL_INT16(500, applyVolume(1000, 50));
+}
+void test_expiry_uses_monotonic_wrap_safe_clock() {
+    const uint8_t bytes[] = {1,2,3}; AudioSessionState state;
+    state.open(1, true); auto start = makeStart(bytes, 3, crc32(bytes, 3));
+    start.expiryAfterAcceptMs = 1000;
+    TEST_ASSERT_TRUE(state.start(1, 2, start, 0xFFFFFF00U));
+    TEST_ASSERT_FALSE(state.expired(0x00000100U));
+    TEST_ASSERT_TRUE(state.expired(0x00000300U));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
+    RUN_TEST(test_volume_zero_unity_and_clamp);
+    RUN_TEST(test_expiry_uses_monotonic_wrap_safe_clock);
     RUN_TEST(test_android_start_audio_fixed_vector_parses);
     RUN_TEST(test_requires_open_start_and_matching_ids);
     RUN_TEST(test_final_crc_and_playback_completion_are_distinct);

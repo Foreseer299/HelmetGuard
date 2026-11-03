@@ -40,6 +40,7 @@ object HelmetAudioProtocol {
     const val STATUS_COMPLETED: Int = 9
     const val STATUS_UNDERRUN: Int = 10
     const val STATUS_START_REJECTED: Int = 11
+    const val STATUS_EXPIRED: Int = 12
 
     fun requiredBlocksForBuffer(bufferMs: Int, sampleRate: Int = SAMPLE_RATE_HZ, blockSamples: Int = BLOCK_SAMPLES): Int =
         ceil(bufferMs.toDouble() * sampleRate / 1_000.0 / blockSamples).toInt()
@@ -96,8 +97,8 @@ object HelmetAudioProtocol {
     }
 
     fun decodeStatus(bytes: ByteArray): AudioStatus? {
-        if (bytes.size != 14 || !hasValidTrailingCrc(bytes)) return null
-        val b = ByteBuffer.wrap(bytes, 0, 12).order(ByteOrder.LITTLE_ENDIAN)
+        if (bytes.size !in setOf(14, 18) || !hasValidTrailingCrc(bytes)) return null
+        val b = ByteBuffer.wrap(bytes, 0, bytes.size - 2).order(ByteOrder.LITTLE_ENDIAN)
         if ((b.get().toInt() and 0xff) != VERSION) return null
         val code = b.get().toInt() and 0xff
         val sessionId = b.int.toLong() and 0xffff_ffffL
@@ -105,7 +106,7 @@ object HelmetAudioProtocol {
         val authorizedThrough = b.short.toInt() and 0xffff
         val outputReady = b.get().toInt() and 0x01 != 0
         b.get() // reserved
-        return AudioStatus(code, sessionId, expectedSequence, authorizedThrough, outputReady)
+        return AudioStatus(code, sessionId, expectedSequence, authorizedThrough, outputReady, if (bytes.size == 18) b.short.toInt() and 0xffff else null, if (bytes.size == 18) b.short.toInt() and 0xffff else null)
     }
 
     private fun hasValidTrailingCrc(bytes: ByteArray): Boolean {
@@ -114,7 +115,7 @@ object HelmetAudioProtocol {
         return Crc16Ccitt.compute(bytes, 0, bytes.size - 2) == expected
     }
 
-    fun wholeAudioCrc32(blocks: List<ByteArray>): Long = CRC32().apply { blocks.forEach(::update) }.value
+    fun wholeAudioCrc32(blocks: List<ByteArray>): Long = CRC32().apply { blocks.forEach { update(it, 0, it.size) } }.value
 
     fun encodeControl(opcode: Int, sessionId: Long, audioId: Long, payload: ByteArray = ByteArray(0)): ByteArray {
         require(opcode in 0..0xff && sessionId in 0..0xffff_ffffL && audioId in 0..0xffff_ffffL && payload.size <= 0xffff)
@@ -166,7 +167,9 @@ data class AudioStatus(
     val sessionId: Long,
     val expectedSequence: Int,
     val authorizedThrough: Int,
-    val outputReady: Boolean
+    val outputReady: Boolean,
+    val receivedBlocks: Int? = null,
+    val submittedBlocks: Int? = null
 )
 
 data class AudioDataPacket(
@@ -242,7 +245,8 @@ data class AudioSendClaim(val blockIndex: Int, val sequence: Int, val retransmis
 /** Independent fresh-send and retransmit cursors; a NACK never rewinds cumulative authorization. */
 class ReliableAudioSendCursor(
     private val totalBlocks: Int,
-    private val maximumRetriesPerBlock: Int = 3
+    private val maximumRetriesPerBlock: Int = 3,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
     init { require(totalBlocks in 1..0xffff && maximumRetriesPerBlock >= 1) }
 
@@ -252,6 +256,7 @@ class ReliableAudioSendCursor(
     private var retransmitIndex: Int? = null
     private var lastRequestedGapIndex: Int? = null
     private val retries = IntArray(totalBlocks)
+    private var lastRetryMs = Long.MIN_VALUE
 
     @Synchronized
     fun updateAuthorization(candidate: Int) {
@@ -272,7 +277,8 @@ class ReliableAudioSendCursor(
         if (!requestsRetransmit || expectedIndex >= nextFreshIndex || expectedIndex < highestAcknowledgedIndex) {
             return true
         }
-        if (lastRequestedGapIndex == expectedIndex) return true // duplicate/stale NACK from the same rejected burst
+        if (lastRequestedGapIndex == expectedIndex && (retransmitIndex != null || nowMs() - lastRetryMs < 500)) return true
+        lastRetryMs = nowMs()
         lastRequestedGapIndex = expectedIndex
         retries[expectedIndex]++
         if (retries[expectedIndex] > maximumRetriesPerBlock) return false

@@ -17,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 
 data class OfflineTtsEngineInfo(
@@ -37,6 +38,7 @@ class LocalTtsSynthesizer(context: Context) {
     @Volatile private var engineIsSystemApp: Boolean = false
 
     init {
+        cleanupStaleFiles()
         tts = TextToSpeech(appContext) { status ->
             val ok = status == TextToSpeech.SUCCESS
             if (ok) {
@@ -58,12 +60,12 @@ class LocalTtsSynthesizer(context: Context) {
     }
 
     suspend fun availableChineseVoices(): List<Voice> {
-        if (!ready.await()) return emptyList()
+        if (!(withTimeoutOrNull(5_000) { ready.await() } ?: false)) return emptyList()
         return eligibleVoices().sortedWith(compareByDescending<Voice> { it.quality }.thenBy { it.name })
     }
 
     suspend fun offlineEngineInfo(): OfflineTtsEngineInfo {
-        val initialized = ready.await()
+        val initialized = (withTimeoutOrNull(5_000) { ready.await() } ?: false)
         return OfflineTtsEngineInfo(
             enginePackage,
             initialized && engineIsSystemApp,
@@ -73,7 +75,7 @@ class LocalTtsSynthesizer(context: Context) {
     }
 
     suspend fun speakPreview(text: String, voiceName: String? = null, speechRate: Float = 1f, pitch: Float = 1f): Boolean {
-        val initialized = ready.await()
+        val initialized = (withTimeoutOrNull(5_000) { ready.await() } ?: false)
         val voice = if (initialized) resolveEligibleVoice(voiceName) else null
         if (voice != null) {
             tts.voice = voice
@@ -97,7 +99,7 @@ class LocalTtsSynthesizer(context: Context) {
         targetRateHz: Int = 16_000
     ): ShortArray {
         require(text.isNotBlank() && text.length <= 120)
-        val systemReady = ready.await()
+        val systemReady = (withTimeoutOrNull(5_000) { ready.await() } ?: false)
         val systemVoice = if (systemReady) resolveEligibleVoice(voiceName) else null
         if (systemVoice != null) {
             try {

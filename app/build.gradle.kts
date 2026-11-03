@@ -17,15 +17,27 @@ android {
         applicationId = "com.helmet.guard"
         minSdk = 31
         targetSdk = 35
-        versionCode = 41
-        versionName = "2.2.0-alpha02"
+        versionCode = 43
+        versionName = "2.2.0-alpha04"
+        manifestPlaceholders["appLabel"] = "HelmetGuard"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk.abiFilters += setOf("arm64-v8a")
         vectorDrawables.useSupportLibrary = true
     }
 
+    signingConfigs.getByName("debug") {
+        providers.environmentVariable("HELMETGUARD_DEBUG_STORE").orNull?.let {
+            storeFile = file(it)
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
     buildTypes {
-        debug { applicationIdSuffix = ".debug" }
+        debug {
+            applicationIdSuffix = ".debug"
+            manifestPlaceholders["appLabel"] = "HelmetGuard"
+        }
         release {
             isMinifyEnabled = true
             proguardFiles(
