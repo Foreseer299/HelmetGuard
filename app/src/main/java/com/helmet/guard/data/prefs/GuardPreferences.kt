@@ -36,6 +36,7 @@ class GuardPreferences(private val context: Context) {
         val announceCalls = booleanPreferencesKey("announce_calls")
         val announceSms = booleanPreferencesKey("announce_sms")
         val announceRiderApps = booleanPreferencesKey("announce_rider_apps")
+        val announceRiderIncome = booleanPreferencesKey("announce_rider_income")
         val hideVerificationCodes = booleanPreferencesKey("hide_verification_codes")
         val mutedAnnouncementEvents = stringSetPreferencesKey("muted_announcement_events")
     }
@@ -60,6 +61,7 @@ class GuardPreferences(private val context: Context) {
     val announceCalls: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.announceCalls] ?: true }
     val announceSms: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.announceSms] ?: true }
     val announceRiderApps: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.announceRiderApps] ?: true }
+    val announceRiderIncome: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.announceRiderIncome] ?: true }
     val hideVerificationCodes: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.hideVerificationCodes] ?: true }
     val mutedAnnouncementEvents: Flow<Set<String>> = context.guardDataStore.data.map { it[Keys.mutedAnnouncementEvents] ?: emptySet() }
 
@@ -82,6 +84,7 @@ class GuardPreferences(private val context: Context) {
     suspend fun setAnnouncementSources(calls: Boolean, sms: Boolean, riderApps: Boolean) = context.guardDataStore.edit {
         it[Keys.announceCalls] = calls; it[Keys.announceSms] = sms; it[Keys.announceRiderApps] = riderApps
     }
+    suspend fun setAnnounceRiderIncome(value: Boolean) = context.guardDataStore.edit { it[Keys.announceRiderIncome] = value }
     suspend fun setHideVerificationCodes(value: Boolean) = context.guardDataStore.edit { it[Keys.hideVerificationCodes] = value }
     suspend fun setAnnouncementEventEnabled(category: String, enabled: Boolean) = context.guardDataStore.edit { prefs ->
         val muted = (prefs[Keys.mutedAnnouncementEvents] ?: emptySet()).toMutableSet()

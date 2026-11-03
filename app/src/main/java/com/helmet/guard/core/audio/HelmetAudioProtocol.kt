@@ -28,6 +28,19 @@ object HelmetAudioProtocol {
     const val OP_PLAY_FIXED_PROMPT: Int = 0x05
     const val OP_QUERY_STATUS: Int = 0x06
 
+    const val STATUS_IDLE: Int = 0
+    const val STATUS_OPEN: Int = 1
+    const val STATUS_INTEGRITY_ERROR: Int = 2
+    const val STATUS_SESSION_MISMATCH: Int = 3
+    const val STATUS_SEQUENCE_GAP: Int = 4
+    const val STATUS_MALFORMED: Int = 5
+    const val STATUS_CANCELLED: Int = 6
+    const val STATUS_BUFFERING: Int = 7
+    const val STATUS_PLAYING: Int = 8
+    const val STATUS_COMPLETED: Int = 9
+    const val STATUS_UNDERRUN: Int = 10
+    const val STATUS_START_REJECTED: Int = 11
+
     fun requiredBlocksForBuffer(bufferMs: Int, sampleRate: Int = SAMPLE_RATE_HZ, blockSamples: Int = BLOCK_SAMPLES): Int =
         ceil(bufferMs.toDouble() * sampleRate / 1_000.0 / blockSamples).toInt()
 
@@ -222,4 +235,67 @@ class CumulativeAuthorizationWindow(firstSequence: Int = 0) {
         nextToSend = firstSequence and 0xffff
         authorizedThrough = null
     }
+}
+
+data class AudioSendClaim(val blockIndex: Int, val sequence: Int, val retransmission: Boolean)
+
+/** Independent fresh-send and retransmit cursors; a NACK never rewinds cumulative authorization. */
+class ReliableAudioSendCursor(
+    private val totalBlocks: Int,
+    private val maximumRetriesPerBlock: Int = 3
+) {
+    init { require(totalBlocks in 1..0xffff && maximumRetriesPerBlock >= 1) }
+
+    private var authorizedThrough: Int? = null
+    private var nextFreshIndex = 0
+    private var highestAcknowledgedIndex = 0
+    private var retransmitIndex: Int? = null
+    private var lastRequestedGapIndex: Int? = null
+    private val retries = IntArray(totalBlocks)
+
+    @Synchronized
+    fun updateAuthorization(candidate: Int) {
+        val normalized = candidate and 0xffff
+        val current = authorizedThrough
+        if (current == null || Sequence16.isStrictlyAfter(normalized, current)) authorizedThrough = normalized
+    }
+
+    /** Returns false when a receiver repeatedly requests the same missing block beyond the retry limit. */
+    @Synchronized
+    fun onStatus(code: Int, expectedSequence: Int): Boolean {
+        val expectedIndex = expectedSequence and 0xffff
+        if (expectedIndex > highestAcknowledgedIndex && expectedIndex <= nextFreshIndex) {
+            highestAcknowledgedIndex = expectedIndex
+            lastRequestedGapIndex = null
+        }
+        val requestsRetransmit = code == HelmetAudioProtocol.STATUS_SEQUENCE_GAP || code == HelmetAudioProtocol.STATUS_UNDERRUN
+        if (!requestsRetransmit || expectedIndex >= nextFreshIndex || expectedIndex < highestAcknowledgedIndex) {
+            return true
+        }
+        if (lastRequestedGapIndex == expectedIndex) return true // duplicate/stale NACK from the same rejected burst
+        lastRequestedGapIndex = expectedIndex
+        retries[expectedIndex]++
+        if (retries[expectedIndex] > maximumRetriesPerBlock) return false
+        retransmitIndex = expectedIndex
+        return true
+    }
+
+    @Synchronized
+    fun nextClaim(): AudioSendClaim? {
+        retransmitIndex?.let { index ->
+            if (index < nextFreshIndex) {
+                retransmitIndex = if (index + 1 < nextFreshIndex) index + 1 else null
+                return AudioSendClaim(index, index and 0xffff, true)
+            }
+            retransmitIndex = null
+        }
+        if (nextFreshIndex >= totalBlocks) return null
+        val frontier = authorizedThrough ?: return null
+        val sequence = nextFreshIndex and 0xffff
+        if (!Sequence16.isAtOrBefore(sequence, frontier)) return null
+        return AudioSendClaim(nextFreshIndex, sequence, false).also { nextFreshIndex++ }
+    }
+
+    @Synchronized
+    fun allFreshBlocksSent(): Boolean = nextFreshIndex == totalBlocks
 }

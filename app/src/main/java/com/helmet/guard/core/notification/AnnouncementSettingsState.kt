@@ -24,6 +24,7 @@ data class AnnouncementSettingsSnapshot(
     val calls: Boolean = true,
     val sms: Boolean = true,
     val riderApps: Boolean = true,
+    val riderIncome: Boolean = true,
     val hideVerificationCodes: Boolean = true,
     val mutedCategories: Set<RiderEventCategory> = emptySet()
 ) {
@@ -46,6 +47,7 @@ data class AnnouncementSettingsSnapshot(
             detail = detail,
             maxCharacters = max,
             announceVerificationCodePresence = hideVerificationCodes,
+            announceRiderIncome = riderIncome,
             enabledCategories = RiderEventCategory.entries.toSet() - mutedCategories
         )
     }
@@ -66,6 +68,7 @@ class AnnouncementSettingsState(preferences: GuardPreferences) {
         scope.launch { preferences.announceCalls.collectLatest { update { copy(calls = it) } } }
         scope.launch { preferences.announceSms.collectLatest { update { copy(sms = it) } } }
         scope.launch { preferences.announceRiderApps.collectLatest { update { copy(riderApps = it) } } }
+        scope.launch { preferences.announceRiderIncome.collectLatest { update { copy(riderIncome = it) } } }
         scope.launch { preferences.hideVerificationCodes.collectLatest { update { copy(hideVerificationCodes = it) } } }
         scope.launch {
             preferences.mutedAnnouncementEvents.collectLatest { names ->

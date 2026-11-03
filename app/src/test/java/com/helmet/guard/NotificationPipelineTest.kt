@@ -87,9 +87,88 @@ class NotificationPipelineTest {
     }
 
     @Test
-    fun `promotion is filtered`() {
-        val event = normalize("限时优惠券", "直播间红包，立即领取", 5_000)
-        assertEquals("PROMOTION", AnnouncementPolicy.evaluate(event).reasonCode)
+    fun `promotion is filtered only after rider business classification`() {
+        val promotionOnly = normalize("限时优惠券", "直播间红包，立即领取", 5_000)
+        assertEquals("PROMOTION", AnnouncementPolicy.evaluate(promotionOnly).reasonCode)
+
+        val realOrder = normalize("新订单", "订单号 A12345，使用优惠券立减", 5_100)
+        val result = AnnouncementPolicy.evaluate(realOrder)
+        assertEquals(AnnouncementDecision.SPEAK, result.decision)
+        assertEquals(RiderEventCategory.NEW_ORDER, result.announcement!!.category)
+    }
+
+    @Test
+    fun `rider income is spoken by default but customer money is hidden`() {
+        val income = normalize("新订单", "订单号 A12345，预计收入 ¥12.50", 5_200)
+        assertTrue(AnnouncementPolicy.evaluate(income).announcement!!.speechText.contains("预计收入12.50元"))
+
+        val cash = normalize("新订单", "订单号 A12345，代收货款18.50元", 5_300)
+        val detailed = AnnouncementPolicy.evaluate(cash, AnnouncementProfile(detail = ContentDetail.DETAILED, maxCharacters = 90))
+        assertFalse(detailed.announcement!!.speechText.contains("18.50"))
+        assertTrue(detailed.announcement!!.speechText.contains("金额已隐藏"))
+
+        val mutedIncome = AnnouncementPolicy.evaluate(
+            income,
+            AnnouncementProfile(detail = ContentDetail.DETAILED, maxCharacters = 90, announceRiderIncome = false)
+        )
+        assertFalse(mutedIncome.announcement!!.speechText.contains("12.50"))
+    }
+
+    @Test
+    fun `detailed mode hides address phone and full order id`() {
+        val event = normalize(
+            "新订单",
+            "订单号 A12345，配送地址：北京市朝阳区建国路88号1栋，联系13800138000",
+            5_400
+        )
+        val speech = AnnouncementPolicy.evaluate(
+            event,
+            AnnouncementProfile(detail = ContentDetail.DETAILED, maxCharacters = 90)
+        ).announcement!!.speechText
+        assertFalse(speech.contains("A12345"))
+        assertFalse(speech.contains("建国路"))
+        assertFalse(speech.contains("13800138000"))
+        assertTrue(speech.contains("地址详情已隐藏"))
+        assertTrue(speech.contains("电话号码已隐藏"))
+    }
+
+    @Test
+    fun `same reliable order keeps only newest pending state`() {
+        val scheduler = AnnouncementScheduler()
+        val accepted = AnnouncementPolicy.evaluate(normalize("新订单", "订单号 A12345", 5_500)).announcement!!
+        val cancelled = AnnouncementPolicy.evaluate(normalize("订单已取消", "订单号 A12345", 5_600)).announcement!!
+        scheduler.enqueue(accepted, 5_500)
+        val replacement = scheduler.enqueue(cancelled, 5_600)
+        assertEquals("REPLACED_SAME_BUSINESS_KEY", replacement.reasonCode)
+        assertEquals(RiderEventCategory.CANCELLED, scheduler.poll(5_600)!!.category)
+        assertNull(scheduler.poll(5_600))
+    }
+
+    @Test
+    fun `late state cannot replace newer state for same order`() {
+        val scheduler = AnnouncementScheduler()
+        val newer = AnnouncementPolicy.evaluate(normalize("订单已取消", "订单号 A12345", 5_800)).announcement!!
+        val older = AnnouncementPolicy.evaluate(normalize("新订单", "订单号 A12345", 5_700)).announcement!!
+        scheduler.enqueue(newer, 5_800)
+        assertEquals("STALE_BUSINESS_UPDATE", scheduler.enqueue(older, 5_900).reasonCode)
+        assertEquals(RiderEventCategory.CANCELLED, scheduler.poll(5_900)!!.category)
+    }
+
+    @Test
+    fun `pending queue is capped at three without merging unrelated orders`() {
+        val scheduler = AnnouncementScheduler()
+        repeat(5) { index ->
+            val announcement = AnnouncementPolicy.evaluate(
+                normalize("新订单", "订单号 CAP00$index 预计收入${index + 5}元", 6_000L + index)
+            ).announcement!!
+            scheduler.enqueue(announcement, 6_000L + index)
+        }
+        val keys = buildList {
+            repeat(3) { scheduler.poll(7_000L)?.businessKey?.let(::add) }
+        }
+        assertEquals(3, keys.size)
+        assertEquals(3, keys.distinct().size)
+        assertNull(scheduler.poll(7_000L))
     }
 
     @Test

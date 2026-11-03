@@ -16,6 +16,7 @@ gen/
 out/
 build/
 app/build/
+app/src/main/assets/offline_tts/
 firmware/.pio/
 artifacts/
 .gradle/

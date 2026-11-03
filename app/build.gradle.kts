@@ -17,9 +17,10 @@ android {
         applicationId = "com.helmet.guard"
         minSdk = 31
         targetSdk = 35
-        versionCode = 40
-        versionName = "2.2.0-alpha01"
+        versionCode = 41
+        versionName = "2.2.0-alpha02"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk.abiFilters += setOf("arm64-v8a")
         vectorDrawables.useSupportLibrary = true
     }
 
@@ -43,9 +44,13 @@ android {
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true; buildConfig = true }
     packaging.resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+    androidResources.noCompress += listOf("onnx", "fst", "txt")
 }
 
 dependencies {
+    val embeddedTtsAar = file("libs/sherpa-onnx-1.13.8.aar")
+    if (embeddedTtsAar.exists()) implementation(files(embeddedTtsAar))
+
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
@@ -56,7 +61,7 @@ dependencies {
     implementation(libs.androidx.ui.graphics)
     implementation(libs.androidx.ui.tooling.preview)
     implementation(libs.androidx.material3)
-    implementation(libs.androidx.material.icons.extended)
+    implementation(libs.androidx.material.icons.core)
     implementation(libs.androidx.navigation.compose)
 
     implementation(libs.androidx.room.runtime)

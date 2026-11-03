@@ -68,6 +68,7 @@ data class AnnouncementProfile(
     val maxQueueAgeMs: Long = 60_000,
     val allowUnknownSmsBody: Boolean = false,
     val announceVerificationCodePresence: Boolean = true,
+    val announceRiderIncome: Boolean = true,
     val announceAmounts: Boolean = false,
     val announceFullAddress: Boolean = false,
     val enabledCategories: Set<RiderEventCategory> = RiderEventCategory.entries.toSet()

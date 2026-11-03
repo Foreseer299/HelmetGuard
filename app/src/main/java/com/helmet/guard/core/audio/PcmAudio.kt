@@ -53,9 +53,14 @@ object PcmResampler {
         val mono = if (audio.channels == 1) audio.samples else ShortArray(audio.samples.size / 2) { index ->
             ((audio.samples[index * 2].toInt() + audio.samples[index * 2 + 1].toInt()) / 2).toShort()
         }
-        if (audio.sampleRateHz == targetRateHz || mono.size <= 1) return mono
-        val outputSize = ((mono.size.toLong() * targetRateHz) / audio.sampleRateHz).toInt().coerceAtLeast(1)
-        val ratio = audio.sampleRateHz.toDouble() / targetRateHz
+        return monoToRate(mono, audio.sampleRateHz, targetRateHz)
+    }
+
+    fun monoToRate(mono: ShortArray, sourceRateHz: Int, targetRateHz: Int): ShortArray {
+        require(sourceRateHz > 0 && targetRateHz > 0)
+        if (sourceRateHz == targetRateHz || mono.size <= 1) return mono
+        val outputSize = ((mono.size.toLong() * targetRateHz) / sourceRateHz).toInt().coerceAtLeast(1)
+        val ratio = sourceRateHz.toDouble() / targetRateHz
         return ShortArray(outputSize) { outputIndex ->
             val source = outputIndex * ratio
             val left = floor(source).toInt().coerceIn(0, mono.lastIndex)

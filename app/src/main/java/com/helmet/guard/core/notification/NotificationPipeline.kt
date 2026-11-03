@@ -86,9 +86,15 @@ object NotificationNormalizer {
 
 object AnnouncementPolicy {
     private val url = Regex("(?:https?://|www\\.)\\S+", RegexOption.IGNORE_CASE)
+    private val phoneNumber = Regex("(?<!\\d)(?:\\+?86[- ]?)?1[3-9]\\d{9}(?!\\d)")
     private val longNumber = Regex("(?<!\\d)\\d{6,}(?!\\d)")
     private val verification = Regex("(?:验证码|校验码|动态码|verification|otp)[^0-9]{0,8}[0-9]{4,8}", RegexOption.IGNORE_CASE)
-    private val fullAddress = Regex("([\\p{IsHan}A-Za-z0-9]{2,}(?:省|市|区|县|镇|街道|路|巷|号|栋|单元|室)){2,}")
+    private val orderIdentifier = Regex("((?:订单|任务|单号|订单号|任务号)\\s*[：:#号]?\\s*)([A-Za-z0-9][A-Za-z0-9_-]{4,31})", RegexOption.IGNORE_CASE)
+    private val riderIncome = Regex("(预计收入|预计可得|配送费|跑腿费|本单收入|奖励|补贴)\\s*[：:]?\\s*(?:[¥￥]\\s*)?(\\d+(?:\\.\\d{1,2})?)\\s*(?:元|块钱?)?", RegexOption.IGNORE_CASE)
+    private val anyAmount = Regex("(?:[¥￥]\\s*\\d+(?:\\.\\d{1,2})?|(?:人民币|RMB)\\s*\\d+(?:\\.\\d{1,2})?|\\d+(?:\\.\\d{1,2})?\\s*(?:元|块钱?))", RegexOption.IGNORE_CASE)
+    private val explicitAddress = Regex("(?:收货地址|配送地址|取货地址|送达地址|地址)\\s*[：:]?\\s*[^，,。;；]{3,60}")
+    private val administrativeAddress = Regex("[\\p{IsHan}A-Za-z0-9-]{2,}(?:省|自治区|特别行政区)[^，,。;；]{2,50}|[\\p{IsHan}A-Za-z0-9-]{2,}(?:市|区|县)[^，,。;；]{2,45}(?:路|街|巷|弄|大道|小区|村|栋|单元|室|号楼)[^，,。;；]{0,25}")
+    private val roadAddress = Regex("[\\p{IsHan}A-Za-z0-9-]{2,}(?:路|街|巷|弄|大道|小区|村)[^，,。;；]{0,30}(?:\\d+号(?:楼)?|栋|单元|室)?")
     private val promotion = Regex("优惠券|领券|红包|满减|直播|签到|抽奖|砍价|秒杀|拉新|猜你喜欢|促销|特惠|广告")
 
     private val categories = listOf(
@@ -109,8 +115,9 @@ object AnnouncementPolicy {
 
         val combined = listOf(event.title, event.text).filter { it.isNotBlank() }.joinToString("，")
         if (combined.isBlank()) return filtered("EMPTY")
-        if (promotion.containsMatchIn(combined)) return filtered("PROMOTION")
 
+        // Recognize rider work first. A valid new-order/cancellation/timeout must not disappear just
+        // because the body also mentions a coupon or promotion seen by the customer.
         val category = when (event.source) {
             AnnouncementSource.CALL -> RiderEventCategory.INCOMING_CALL
             AnnouncementSource.SMS -> RiderEventCategory.SMS_MESSAGE
@@ -118,6 +125,7 @@ object AnnouncementPolicy {
                 ?: RiderEventCategory.GENERIC
             AnnouncementSource.UNKNOWN -> RiderEventCategory.GENERIC
         }
+        if (category == RiderEventCategory.GENERIC && promotion.containsMatchIn(combined)) return filtered("PROMOTION")
         if (category !in profile.enabledCategories) return filtered("EVENT_DISABLED_${category.name}")
         val priority = when (category) {
             RiderEventCategory.INCOMING_CALL -> AnnouncementPriority.CALL
@@ -131,7 +139,7 @@ object AnnouncementPolicy {
         val sensitive = verification.containsMatchIn(combined)
         if (sensitive && !profile.announceVerificationCodePresence) return filtered("VERIFICATION_CODE_MUTED")
 
-        val redacted = redact(combined, profile, sensitive)
+        val redacted = redact(combined, event.source, profile, sensitive)
         val speech = buildSpeech(event, category, redacted, profile, sensitive)
         if (speech.isBlank()) return filtered("NO_SAFE_SPEECH")
         val fingerprint = sha256(
@@ -163,15 +171,42 @@ object AnnouncementPolicy {
         )
     }
 
-    private fun redact(input: String, profile: AnnouncementProfile, verificationCode: Boolean): String {
+    private fun redact(
+        input: String,
+        source: AnnouncementSource,
+        profile: AnnouncementProfile,
+        verificationCode: Boolean
+    ): String {
+        val preservedIncome = mutableListOf<String>()
         var value = input.replace(url, "链接已省略")
         value = if (verificationCode) verification.replace(value, "验证码内容已隐藏") else value
+        value = value.replace(phoneNumber, "电话号码已隐藏")
+        value = value.replace(orderIdentifier) { match ->
+            val id = match.groupValues[2]
+            "订单号尾号${id.takeLast(4)}"
+        }
+        if (source == AnnouncementSource.RIDER_APP && profile.announceRiderIncome) {
+            value = value.replace(riderIncome) { match ->
+                val marker = "\uE100${('A'.code + preservedIncome.size).toChar()}\uE101"
+                val label = match.groupValues[1]
+                val number = match.groupValues[2]
+                preservedIncome += "$label${number}元"
+                marker
+            }
+        }
+        value = value.replace(anyAmount, "金额已隐藏")
         value = value.replace(longNumber) { match ->
             val raw = match.value
             if (raw.length <= 8) "数字已隐藏" else "编号尾号${raw.takeLast(4)}"
         }
-        if (!profile.announceFullAddress) value = value.replace(fullAddress, "地址详情已隐藏")
-        if (!profile.announceAmounts) value = value.replace(Regex("[¥￥]\\s*\\d+(?:\\.\\d{1,2})?"), "金额已隐藏")
+        if (!profile.announceFullAddress) {
+            value = value.replace(explicitAddress, "地址详情已隐藏")
+                .replace(administrativeAddress, "地址详情已隐藏")
+                .replace(roadAddress, "地址详情已隐藏")
+        }
+        preservedIncome.forEachIndexed { index, income ->
+            value = value.replace("\uE100${('A'.code + index).toChar()}\uE101", income)
+        }
         return value.replace(Regex("([!！?？。,.，])\\1{2,}"), "$1").trim(' ', '，', ',', '。')
     }
 
@@ -201,15 +236,19 @@ object AnnouncementPolicy {
             RiderEventCategory.SMS_MESSAGE -> "收到短信"
             else -> "收到骑手应用通知"
         }
-        val limit = when (profile.detail) {
-            ContentDetail.HINT_ONLY -> 0
-            ContentDetail.BRIEF -> minOf(profile.maxCharacters, 24)
-            ContentDetail.STANDARD -> minOf(profile.maxCharacters, 48)
-            ContentDetail.DETAILED, ContentDetail.CUSTOM -> minOf(profile.maxCharacters, 90)
+        return when (profile.detail) {
+            ContentDetail.HINT_ONLY, ContentDetail.BRIEF -> prefix
+            ContentDetail.STANDARD -> {
+                val income = if (event.source == AnnouncementSource.RIDER_APP && profile.announceRiderIncome) {
+                    riderIncome.find(redacted)?.value
+                } else null
+                if (income.isNullOrBlank()) prefix else "$prefix，$income"
+            }
+            ContentDetail.DETAILED, ContentDetail.CUSTOM -> {
+                val detail = safeSlice(redacted, minOf(profile.maxCharacters, 90))
+                if (detail.isBlank() || detail == prefix) prefix else "$prefix，$detail"
+            }
         }
-        if (limit == 0) return prefix
-        val detail = safeSlice(redacted, limit)
-        return if (detail.isBlank() || detail == prefix) prefix else "$prefix，$detail"
     }
 
     private fun safeSlice(value: String, max: Int): String = if (value.length <= max) value else value.take(max).trimEnd() + "，后续请查看手机"

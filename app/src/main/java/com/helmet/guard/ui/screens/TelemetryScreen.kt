@@ -16,10 +16,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.BugReport
-import androidx.compose.material.icons.outlined.Circle
+import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.AddCircle
 import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -129,10 +129,10 @@ fun TelemetryScreen(
                     onClick = { scope.launch { graph.recorder.stop() } },
                     modifier = Modifier.fillMaxWidth(),
                     colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = GuardRed)
-                ) { Icon(Icons.Outlined.Stop, null); Spacer(Modifier.padding(4.dp)); Text("停止并保存记录") }
+                ) { Icon(Icons.Outlined.Close, null); Spacer(Modifier.padding(4.dp)); Text("停止并保存记录") }
             } else {
                 Button(onClick = { showRecordDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Outlined.Circle, null); Spacer(Modifier.padding(4.dp)); Text("开始参数记录")
+                    Icon(Icons.Outlined.AddCircle, null); Spacer(Modifier.padding(4.dp)); Text("开始参数记录")
                 }
             }
         }
@@ -147,7 +147,7 @@ fun TelemetryScreen(
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(if (scenario == MockScenario.CRASH) Icons.Outlined.BugReport else Icons.Outlined.PlayArrow, null)
+                        Icon(if (scenario == MockScenario.CRASH) Icons.Outlined.Build else Icons.Outlined.PlayArrow, null)
                         Spacer(Modifier.padding(4.dp))
                         Text("运行：${scenario.displayName}")
                     }

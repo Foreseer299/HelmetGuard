@@ -1,6 +1,6 @@
 # HelmetGuard BLE Audio Protocol v1 — implementation draft
 
-Status: software prototype. Android and ESP32 codec/protocol code builds, and the firmware exposes an authenticated audio endpoint with `outputReady=false`. This does not claim physical ESP32/MAX98357A playback has passed; decoded prototype blocks are deliberately not played.
+Status: alpha02 software implementation. ESP32 code now initializes an I²S/MAX98357A path, validates START_AUDIO, buffers 50 blocks, streams PCM, extends cumulative authorization on consumption, and reports terminal state. This is build/native-test evidence only: no physical amplifier, speaker, encrypted-throughput, or audible-playback bench pass is claimed. `outputReady` means software I²S initialization succeeded, not that wiring was physically verified.
 
 ## UUIDs
 
@@ -56,13 +56,19 @@ Control:
 version:u8, opcode:u8, sessionId:u32, audioId:u32,
 payloadLength:u16, payload:N, crc16:u16
 
-Status (14 bytes in alpha01):
+START_AUDIO payload (26 bytes):
+codec:u8, channels:u8, sampleRate:u16, totalSamples:u32,
+totalBlocks:u16, blockSamples:u16, totalEncodedBytes:u32,
+startBufferMs:u16, expiryAfterAcceptMs:u16, priority:u8, volume:u8,
+wholeAudioCrc32:u32
+
+Status (14 bytes):
 version:u8, code:u8, sessionId:u32, expectedSeq:u16,
 authorizedThroughSeq:u16, flags:u8, reserved:u8, crc16:u16
 flags bit0=outputReady
 ```
 
-Alpha01 status code 1 means `DECODED_NOT_PLAYED`; it must never be interpreted as audible playback. Later bench firmware will add explicit STARTED/COMPLETED/CRC_ERROR/UNDERRUN/ABORTED states before setting `outputReady=true`.
+Status codes: `0 IDLE`, `1 OPEN`, `2 INTEGRITY_ERROR`, `3 SESSION_MISMATCH`, `4 SEQUENCE_GAP`, `5 MALFORMED`, `6 CANCELLED`, `7 BUFFERING`, `8 PLAYING`, `9 COMPLETED`, `10 UNDERRUN`, `11 START_REJECTED`. Android claims `PLAYED_CONFIRMED` only after a same-session `COMPLETED`; any terminal ambiguity remains `PLAYBACK_RESULT_UNKNOWN` and is not replayed automatically.
 
 ## Data packet
 
@@ -84,8 +90,8 @@ Fixed overhead is 16 bytes. ATT value max is `negotiatedMtu - 3`; therefore maxi
 - A new random non-zero sessionId is opened on each BLE READY connection.
 - Every utterance has a new non-zero audioId.
 - Receiver accepts only expectedSeq; future blocks return `SEQ_GAP` and are not queued.
-- Duplicates at or below ackThroughSeq are ignored idempotently.
-- App retains unacknowledged blocks and resends from expectedSeq.
+- Duplicates and future blocks are rejected without advancing state; Status repeats the current expectedSeq.
+- App keeps separate fresh-send and retransmit cursors, retains blocks, ignores stale NACKs after a newer expectedSeq, and resends from expectedSeq without rewinding cumulative authorization.
 - Disconnect or new session clears audio state. Old packets cannot resume playback.
 - Expiry is relative: phone checks age before START; helmet counts expiry from START acceptance using its own monotonic clock.
 
@@ -99,4 +105,4 @@ On a hardware or phone incident, the helmet rejects the current audioId, stops o
 
 ## Security
 
-Audio Capabilities/Control/Data require an authenticated encrypted BLE link. Companion Device association is not sufficient. The prototype firmware generates and stores a per-device six-digit passkey, exposes it on the serial provisioning channel, and uses it in SMP bonding. Production packaging must replace the serial provisioning step with a per-device printed/QR credential and a physical pairing window. Performance and preemption tests must use the final encrypted mode.
+Audio Capabilities/Control/Data and safety command characteristic FFF3 require an authenticated encrypted BLE link. Companion Device association is not sufficient. The prototype firmware generates and stores a per-device six-digit passkey, exposes it on the serial provisioning channel, and uses it in SMP bonding. Production packaging must replace the serial provisioning step with a per-device printed/QR credential and a physical pairing window. Performance and preemption tests must use the final encrypted mode.

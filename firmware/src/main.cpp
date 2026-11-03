@@ -4,13 +4,19 @@
 #include <NimBLEDevice.h>
 #include <Preferences.h>
 #include <Wire.h>
+#include <driver/i2s.h>
 #include <esp_task_wdt.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 #include <cmath>
 #include <string>
 
 #include "BoardConfig.h"
 #include "HelmetAudioProtocol.h"
+#include "HelmetAudioSession.h"
 #include "HelmetProtocol.h"
 
 namespace {
@@ -39,11 +45,18 @@ NimBLECharacteristic* audioControlCharacteristic = nullptr;
 NimBLECharacteristic* audioDataCharacteristic = nullptr;
 NimBLECharacteristic* audioStatusCharacteristic = nullptr;
 
-// v2.2 software protocol endpoint. I2S output remains disabled until the amplifier/pin map is
-// bench-verified; capabilities explicitly prevent the phone from treating decoded data as played.
-uint32_t audioSessionId = 0;
-uint16_t audioExpectedSequence = 0;
-uint16_t audioAuthorizedThrough = 0xFFFFU;
+struct PcmAudioBlock {
+    uint16_t validSamples = 0;
+    int16_t samples[helmetguard::audio::kBlockSamples] = {};
+};
+
+helmetguard::audio::AudioSessionState audioSession;
+QueueHandle_t audioPcmQueue = nullptr;
+SemaphoreHandle_t audioMutex = nullptr;
+TaskHandle_t audioPlaybackTaskHandle = nullptr;
+bool audioOutputReady = false;
+bool audioPlaybackStarted = false;
+bool audioInputComplete = false;
 uint32_t audioValidBlocks = 0;
 uint32_t audioRejectedBlocks = 0;
 
@@ -98,6 +111,9 @@ uint8_t pendingClicks = 0;
 
 inline uint8_t nextSequence() { return sequenceNumber++; }
 void clearAudioPrototypeState(uint8_t statusCode);
+void sendAudioPrototypeStatus(uint8_t statusCode);
+bool initializeAudioOutput();
+void audioPlaybackTask(void*);
 
 void setBuzzer(bool enabled) {
     digitalWrite(HG_PIN_BUZZER, enabled == static_cast<bool>(HG_BUZZER_ACTIVE_HIGH) ? HIGH : LOW);
@@ -377,49 +393,99 @@ void processCommand(const uint8_t* data, size_t length) {
     }
 }
 
-void clearAudioPrototypeState(uint8_t statusCode) {
-    audioSessionId = 0;
-    audioExpectedSequence = 0;
-    audioAuthorizedThrough = 0xFFFFU;
-    if (audioStatusCharacteristic != nullptr && clientConnected) {
-        uint8_t status[14] = {helmetguard::audio::kVersion, statusCode};
-        helmetguard::putU32Le(status + 2, 0);
-        helmetguard::putU16Le(status + 6, 0);
-        helmetguard::putU16Le(status + 8, 0xFFFFU);
-        status[10] = 0;  // outputReady=false: no MAX98357A pin map has been bench-verified.
-        status[11] = 0;
-        helmetguard::putU16Le(status + 12, helmetguard::audio::crc16Ccitt(status, 12));
-        audioStatusCharacteristic->setValue(status, sizeof(status));
-        audioStatusCharacteristic->notify();
-    }
-}
-
 void sendAudioPrototypeStatus(uint8_t statusCode) {
     if (audioStatusCharacteristic == nullptr || !clientConnected) return;
+    uint32_t sessionId = 0;
+    uint16_t expectedSequence = 0;
+    uint16_t authorizedThrough = 0xFFFFU;
+    if (audioMutex != nullptr && xSemaphoreTake(audioMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        sessionId = audioSession.sessionId();
+        expectedSequence = audioSession.expectedSequence();
+        authorizedThrough = audioSession.authorizedThrough();
+        xSemaphoreGive(audioMutex);
+    }
     uint8_t status[14] = {helmetguard::audio::kVersion, statusCode};
-    helmetguard::putU32Le(status + 2, audioSessionId);
-    helmetguard::putU16Le(status + 6, audioExpectedSequence);
-    helmetguard::putU16Le(status + 8, audioAuthorizedThrough);
-    status[10] = 0;  // Decoding was validated, physical playback is not available in this build.
+    helmetguard::putU32Le(status + 2, sessionId);
+    helmetguard::putU16Le(status + 6, expectedSequence);
+    helmetguard::putU16Le(status + 8, authorizedThrough);
+    status[10] = audioOutputReady ? 1 : 0;
     status[11] = 0;
     helmetguard::putU16Le(status + 12, helmetguard::audio::crc16Ccitt(status, 12));
     audioStatusCharacteristic->setValue(status, sizeof(status));
     audioStatusCharacteristic->notify();
 }
 
+void clearAudioPrototypeState(uint8_t statusCode) {
+    if (audioMutex != nullptr && xSemaphoreTake(audioMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        audioSession.cancel();
+        audioPlaybackStarted = false;
+        audioInputComplete = false;
+        xSemaphoreGive(audioMutex);
+    }
+    if (audioPcmQueue != nullptr) xQueueReset(audioPcmQueue);
+#if HG_ENABLE_I2S_AUDIO
+    if (audioOutputReady) {
+        i2s_stop(I2S_NUM_0);
+        i2s_zero_dma_buffer(I2S_NUM_0);
+    }
+#endif
+    // Notify while retaining the old session id so the phone can distinguish cancellation from ambiguity.
+    sendAudioPrototypeStatus(statusCode);
+    if (audioMutex != nullptr && xSemaphoreTake(audioMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        audioSession.reset();
+        xSemaphoreGive(audioMutex);
+    }
+}
+
+uint8_t currentAudioStatusCode() {
+    uint8_t code = 0;
+    if (audioMutex == nullptr || xSemaphoreTake(audioMutex, pdMS_TO_TICKS(20)) != pdTRUE) return code;
+    switch (audioSession.phase()) {
+        case helmetguard::audio::AudioPhase::OPEN: code = 1; break;
+        case helmetguard::audio::AudioPhase::STARTED: code = 7; break;
+        case helmetguard::audio::AudioPhase::RECEIVING: code = audioPlaybackStarted ? 8 : 7; break;
+        case helmetguard::audio::AudioPhase::COMPLETE: code = 9; break;
+        case helmetguard::audio::AudioPhase::CANCELLED: code = 6; break;
+        case helmetguard::audio::AudioPhase::ERROR: code = 2; break;
+        default: code = 0; break;
+    }
+    xSemaphoreGive(audioMutex);
+    return code;
+}
+
 void processAudioControl(const uint8_t* data, size_t length) {
     helmetguard::audio::ControlFrameView frame{};
     if (!helmetguard::audio::parseControlFrame(data, length, frame)) return;
+    if (alarmActive && frame.opcode != 3 && frame.opcode != 6) {
+        sendAudioPrototypeStatus(6);
+        return;
+    }
     if (frame.opcode == 1 && frame.payloadLength == 0) {  // OPEN_SESSION
-        audioSessionId = frame.sessionId;
-        if (audioSessionId == 0) return;
-        audioExpectedSequence = 0;
-        audioAuthorizedThrough = helmetguard::audio::kRequiredStartupBlocks - 1U;
-        sendAudioPrototypeStatus(0);  // Decoder ready, outputReady flag remains false.
+        clearAudioPrototypeState(6);
+        bool opened = false;
+        if (audioMutex != nullptr && xSemaphoreTake(audioMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            opened = audioSession.open(frame.sessionId, audioOutputReady);
+            xSemaphoreGive(audioMutex);
+        }
+        if (opened) sendAudioPrototypeStatus(1);
+    } else if (frame.opcode == 2) {  // START_AUDIO
+        helmetguard::audio::StartAudioView start{};
+        if (!helmetguard::audio::parseStartAudioPayload(frame.payload, frame.payloadLength, start)) {
+            sendAudioPrototypeStatus(11);
+            return;
+        }
+        bool started = false;
+        if (audioMutex != nullptr && xSemaphoreTake(audioMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            audioPlaybackStarted = false;
+            audioInputComplete = false;
+            started = audioSession.start(frame.sessionId, frame.audioId, start);
+            xSemaphoreGive(audioMutex);
+        }
+        sendAudioPrototypeStatus(started ? 7 : 11);
     } else if (frame.opcode == 3) {  // ABORT_AUDIO
-        clearAudioPrototypeState(7);
+        clearAudioPrototypeState(6);
     } else if (frame.opcode == 6) {  // QUERY_STATUS
-        sendAudioPrototypeStatus(0);
+        sendAudioPrototypeStatus(currentAudioStatusCode());
     }
 }
 
@@ -431,24 +497,168 @@ void processAudioData(const uint8_t* data, size_t length) {
         ++audioRejectedBlocks; sendAudioPrototypeStatus(2); return;
     }
     const uint32_t sessionId = helmetguard::readU32Le(data + 2);
+    const uint32_t audioId = helmetguard::readU32Le(data + 6);
     const uint16_t sequence = helmetguard::audio::readU16Le(data + 10);
     const uint16_t payloadLength = helmetguard::audio::readU16Le(data + 12);
-    if (sessionId == 0 || sessionId != audioSessionId) { ++audioRejectedBlocks; sendAudioPrototypeStatus(3); return; }
-    if (sequence != audioExpectedSequence || helmetguard::audio::forwardDistance(sequence, audioAuthorizedThrough) > 0x7FFFU) {
-        ++audioRejectedBlocks; sendAudioPrototypeStatus(4); return;
-    }
+    const bool lastBlock = (data[1] & 0x01U) != 0;
     if (length != 14U + payloadLength + 2U) { ++audioRejectedBlocks; sendAudioPrototypeStatus(5); return; }
+
     helmetguard::audio::AdpcmBlockView block{};
-    int16_t decoded[helmetguard::audio::kBlockSamples] = {};
+    PcmAudioBlock pcm{};
     if (!helmetguard::audio::parseAdpcmBlock(data + 14, payloadLength, block) ||
-        !helmetguard::audio::decodeAdpcmBlock(block, decoded, helmetguard::audio::kBlockSamples)) {
+        !helmetguard::audio::decodeAdpcmBlock(block, pcm.samples, helmetguard::audio::kBlockSamples)) {
         ++audioRejectedBlocks; sendAudioPrototypeStatus(5); return;
     }
+    pcm.validSamples = block.validSamples;
+
+    helmetguard::audio::BlockAcceptResult result = helmetguard::audio::BlockAcceptResult::NOT_STARTED;
+    if (audioMutex != nullptr && xSemaphoreTake(audioMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        result = audioSession.acceptBlock(sessionId, audioId, sequence, data + 14, payloadLength, lastBlock);
+        if (result == helmetguard::audio::BlockAcceptResult::INPUT_COMPLETE) audioInputComplete = true;
+        xSemaphoreGive(audioMutex);
+    }
+    if (result != helmetguard::audio::BlockAcceptResult::ACCEPTED &&
+        result != helmetguard::audio::BlockAcceptResult::INPUT_COMPLETE) {
+        ++audioRejectedBlocks;
+        const bool integrityFailure = result == helmetguard::audio::BlockAcceptResult::FINAL_CRC_MISMATCH;
+        sendAudioPrototypeStatus(integrityFailure ? 2 : 4);
+        if (integrityFailure) clearAudioPrototypeState(2);
+        return;
+    }
+    if (audioPcmQueue == nullptr || xQueueSend(audioPcmQueue, &pcm, 0) != pdTRUE) {
+        ++audioRejectedBlocks;
+        clearAudioPrototypeState(10);
+        return;
+    }
     ++audioValidBlocks;
-    audioExpectedSequence = static_cast<uint16_t>(audioExpectedSequence + 1U);
-    // Deliberately do not extend the frontier: without I2S consumption, there is no freed capacity.
-    // This bounds ignored decoded audio to the initial 50-block software-validation window.
-    sendAudioPrototypeStatus(1);  // DECODED_NOT_PLAYED
+    if (result == helmetguard::audio::BlockAcceptResult::INPUT_COMPLETE) sendAudioPrototypeStatus(8);
+}
+
+bool initializeAudioOutput() {
+#if HG_ENABLE_I2S_AUDIO
+    audioPcmQueue = xQueueCreate(56, sizeof(PcmAudioBlock));
+    if (audioPcmQueue == nullptr) return false;
+    i2s_config_t config{};
+    config.mode = static_cast<i2s_mode_t>(I2S_MODE_MASTER | I2S_MODE_TX);
+    config.sample_rate = helmetguard::audio::kSampleRateHz;
+    config.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
+    config.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
+    config.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+    config.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+    config.dma_buf_count = 8;
+    config.dma_buf_len = helmetguard::audio::kBlockSamples;
+    config.use_apll = false;
+    config.tx_desc_auto_clear = true;
+    config.fixed_mclk = 0;
+    i2s_pin_config_t pins{};
+    pins.mck_io_num = I2S_PIN_NO_CHANGE;
+    pins.bck_io_num = HG_PIN_I2S_BCLK;
+    pins.ws_io_num = HG_PIN_I2S_LRC;
+    pins.data_out_num = HG_PIN_I2S_DOUT;
+    pins.data_in_num = I2S_PIN_NO_CHANGE;
+    if (i2s_driver_install(I2S_NUM_0, &config, 0, nullptr) != ESP_OK ||
+        i2s_set_pin(I2S_NUM_0, &pins) != ESP_OK ||
+        i2s_zero_dma_buffer(I2S_NUM_0) != ESP_OK) {
+        return false;
+    }
+    i2s_stop(I2S_NUM_0);
+    if (xTaskCreatePinnedToCore(audioPlaybackTask, "hg-audio", 4096, nullptr, 3, &audioPlaybackTaskHandle, 0) != pdPASS) {
+        i2s_driver_uninstall(I2S_NUM_0);
+        return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+void audioPlaybackTask(void*) {
+    bool underflowReported = false;
+    uint32_t lastAuthorizedNotify = 0;
+    for (;;) {
+        bool canStart = false;
+        bool playbackActive = false;
+        uint32_t remainingBlocks = 0;
+        if (xSemaphoreTake(audioMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            const auto phase = audioSession.phase();
+            playbackActive = audioPlaybackStarted;
+            remainingBlocks = audioSession.totalBlocks() - audioSession.consumedBlocks();
+            const uint32_t required = std::min<uint32_t>(helmetguard::audio::kRequiredStartupBlocks, remainingBlocks);
+            canStart = !playbackActive && required > 0 &&
+                (phase == helmetguard::audio::AudioPhase::STARTED || phase == helmetguard::audio::AudioPhase::RECEIVING) &&
+                uxQueueMessagesWaiting(audioPcmQueue) >= required;
+            if (canStart) audioPlaybackStarted = true;
+            xSemaphoreGive(audioMutex);
+        }
+        if (canStart) {
+#if HG_ENABLE_I2S_AUDIO
+            i2s_start(I2S_NUM_0);
+#endif
+            underflowReported = false;
+            sendAudioPrototypeStatus(8);
+            playbackActive = true;
+        }
+        if (!playbackActive) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+
+        PcmAudioBlock pcm{};
+        if (xQueueReceive(audioPcmQueue, &pcm, pdMS_TO_TICKS(40)) != pdTRUE) {
+            bool complete = false;
+            if (xSemaphoreTake(audioMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                complete = audioSession.phase() == helmetguard::audio::AudioPhase::COMPLETE;
+                if (!complete) audioPlaybackStarted = false;
+                xSemaphoreGive(audioMutex);
+            }
+            if (!complete && !underflowReported) {
+                underflowReported = true;
+#if HG_ENABLE_I2S_AUDIO
+                i2s_stop(I2S_NUM_0);
+                i2s_zero_dma_buffer(I2S_NUM_0);
+#endif
+                sendAudioPrototypeStatus(10);
+            }
+            continue;
+        }
+
+        size_t written = 0;
+#if HG_ENABLE_I2S_AUDIO
+        const esp_err_t writeResult = i2s_write(
+            I2S_NUM_0,
+            pcm.samples,
+            static_cast<size_t>(pcm.validSamples) * sizeof(int16_t),
+            &written,
+            pdMS_TO_TICKS(100)
+        );
+#else
+        const esp_err_t writeResult = ESP_FAIL;
+#endif
+        if (writeResult != ESP_OK || written != static_cast<size_t>(pcm.validSamples) * sizeof(int16_t)) {
+            clearAudioPrototypeState(10);
+            continue;
+        }
+
+        bool complete = false;
+        uint32_t consumed = 0;
+        if (xSemaphoreTake(audioMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            audioSession.blockConsumed();
+            consumed = audioSession.consumedBlocks();
+            complete = audioSession.phase() == helmetguard::audio::AudioPhase::COMPLETE;
+            if (complete) audioPlaybackStarted = false;
+            xSemaphoreGive(audioMutex);
+        }
+        if (complete) {
+#if HG_ENABLE_I2S_AUDIO
+            i2s_zero_dma_buffer(I2S_NUM_0);
+            i2s_stop(I2S_NUM_0);
+#endif
+            sendAudioPrototypeStatus(9);
+        } else if (consumed - lastAuthorizedNotify >= 4U) {
+            lastAuthorizedNotify = consumed;
+            sendAudioPrototypeStatus(8);
+        }
+    }
 }
 
 class ServerCallbacks final : public NimBLEServerCallbacks {
@@ -505,7 +715,10 @@ void initializeBle() {
     NimBLEService* service = server->createService(kServiceUuid);
     telemetryCharacteristic = service->createCharacteristic(kTelemetryUuid, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
     eventCharacteristic = service->createCharacteristic(kEventUuid, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::INDICATE);
-    commandCharacteristic = service->createCharacteristic(kCommandUuid, NIMBLE_PROPERTY::WRITE);
+    commandCharacteristic = service->createCharacteristic(
+        kCommandUuid,
+        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN
+    );
     commandCharacteristic->setCallbacks(&commandCallbacks);
     service->start();
 
@@ -519,7 +732,12 @@ void initializeBle() {
     audioStatusCharacteristic = audioService->createCharacteristic(kAudioStatusUuid, NIMBLE_PROPERTY::NOTIFY);
     audioControlCharacteristic->setCallbacks(&audioControlCallbacks);
     audioDataCharacteristic->setCallbacks(&audioDataCallbacks);
-    uint8_t capabilities[18] = {helmetguard::audio::kVersion, 1, 0x01, 1};
+    uint8_t capabilities[18] = {
+        helmetguard::audio::kVersion,
+        1,
+        static_cast<uint8_t>(0x01U | (audioOutputReady ? 0x02U : 0x00U)),
+        1
+    };
     helmetguard::putU32Le(capabilities + 4, helmetguard::audio::kSampleRateHz);
     helmetguard::putU16Le(capabilities + 8, helmetguard::audio::kBlockSamples);
     helmetguard::putU16Le(capabilities + 10, helmetguard::audio::kRequiredStartupBlocks);
@@ -579,6 +797,9 @@ void setup() {
         Serial.println("ERROR: MPU6050 not found at 0x68");
     }
     batteryPercent = readBatteryPercent();
+    audioMutex = xSemaphoreCreateMutex();
+    audioOutputReady = audioMutex != nullptr && initializeAudioOutput();
+    Serial.printf("I2S/MAX98357A output: %s (software init only; bench playback not yet claimed)\n", audioOutputReady ? "ready" : "unavailable");
     initializeBle();
 }
 

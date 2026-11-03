@@ -12,6 +12,7 @@ constexpr uint16_t kBlockSamples = 256;
 constexpr uint16_t kDefaultStartBufferMs = 800;
 constexpr uint16_t kRequiredStartupBlocks = 50;  // ceil(800ms * 16kHz / 256)
 constexpr size_t kBlockHeaderBytes = 8;
+constexpr size_t kStartAudioPayloadBytes = 26;
 
 inline uint16_t readU16Le(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(p[1]) << 8U;
@@ -32,6 +33,54 @@ inline uint16_t crc16Ccitt(const uint8_t* data, size_t length) {
         }
     }
     return crc;
+}
+
+inline uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t length) {
+    for (size_t i = 0; i < length; ++i) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 1U) != 0 ? (crc >> 1U) ^ 0xEDB88320U : crc >> 1U;
+        }
+    }
+    return crc;
+}
+
+struct StartAudioView {
+    uint8_t codec = 0;
+    uint8_t channels = 0;
+    uint16_t sampleRateHz = 0;
+    uint32_t totalSamples = 0;
+    uint16_t totalBlocks = 0;
+    uint16_t blockSamples = 0;
+    uint32_t totalEncodedBytes = 0;
+    uint16_t startBufferMs = 0;
+    uint16_t expiryAfterAcceptMs = 0;
+    uint8_t priority = 0;
+    uint8_t volume = 0;
+    uint32_t wholeAudioCrc32 = 0;
+};
+
+inline bool parseStartAudioPayload(const uint8_t* data, size_t length, StartAudioView& out) {
+    if (data == nullptr || length != kStartAudioPayloadBytes) return false;
+    out.codec = data[0];
+    out.channels = data[1];
+    out.sampleRateHz = readU16Le(data + 2);
+    out.totalSamples = readU32Le(data + 4);
+    out.totalBlocks = readU16Le(data + 8);
+    out.blockSamples = readU16Le(data + 10);
+    out.totalEncodedBytes = readU32Le(data + 12);
+    out.startBufferMs = readU16Le(data + 16);
+    out.expiryAfterAcceptMs = readU16Le(data + 18);
+    out.priority = data[20];
+    out.volume = data[21];
+    out.wholeAudioCrc32 = readU32Le(data + 22);
+    const uint64_t maximumSamples = static_cast<uint64_t>(out.totalBlocks) * kBlockSamples;
+    const uint64_t minimumSamples = static_cast<uint64_t>(out.totalBlocks - (out.totalBlocks > 0 ? 1U : 0U)) * kBlockSamples + 1U;
+    return out.sampleRateHz == kSampleRateHz && out.blockSamples == kBlockSamples &&
+           out.channels == 1 && out.codec == 1 && out.totalSamples >= minimumSamples &&
+           out.totalSamples <= maximumSamples && out.totalBlocks > 0 && out.totalEncodedBytes > 0 &&
+           out.startBufferMs >= kDefaultStartBufferMs && out.expiryAfterAcceptMs >= 1000 &&
+           out.priority <= 100 && out.volume <= 100;
 }
 
 struct ControlFrameView {

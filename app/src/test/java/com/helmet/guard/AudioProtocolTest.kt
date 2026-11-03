@@ -3,6 +3,7 @@ package com.helmet.guard
 import com.helmet.guard.core.audio.Crc16Ccitt
 import com.helmet.guard.core.audio.CumulativeAuthorizationWindow
 import com.helmet.guard.core.audio.HelmetAudioProtocol
+import com.helmet.guard.core.audio.ReliableAudioSendCursor
 import com.helmet.guard.core.audio.ImaAdpcmBlock
 import com.helmet.guard.core.audio.ImaAdpcmCodec
 import org.junit.Assert.assertArrayEquals
@@ -104,6 +105,18 @@ class AudioProtocolTest {
             hex("0101443322110000000000007822"),
             HelmetAudioProtocol.encodeControl(HelmetAudioProtocol.OP_OPEN_SESSION, 0x11223344, 0)
         )
+        val oneBlock = hex("0000530015000A008090A2D3C4C4D4D5E6F6")
+        val startPayload = HelmetAudioProtocol.startPayload(
+            totalSamples = 256,
+            totalBlocks = 1,
+            totalEncodedBytes = oneBlock.size.toLong(),
+            wholeCrc32 = HelmetAudioProtocol.wholeAudioCrc32(listOf(oneBlock))
+        )
+        assertArrayEquals(hex("0101803E0001000001000001120000002003983A143C42731D38"), startPayload)
+        assertArrayEquals(
+            hex("010244332211070000001A000101803E0001000001000001120000002003983A143C42731D38AB03"),
+            HelmetAudioProtocol.encodeControl(HelmetAudioProtocol.OP_START_AUDIO, 0x11223344, 7, startPayload)
+        )
         val capabilities = HelmetAudioProtocol.decodeCapabilities(hex("01010101803E0000000132008800F7004C9A"))!!
         assertTrue(capabilities.decoderSupported)
         assertFalse(capabilities.outputReady)
@@ -131,6 +144,38 @@ class AudioProtocolTest {
         assertArrayEquals(block, parsed.block)
         encoded[14] = (encoded[14].toInt() xor 0x01).toByte()
         assertNull(HelmetAudioProtocol.decodeDataPacket(encoded))
+    }
+
+    @Test
+    fun `sequence gap retransmits without rewinding fresh authorization`() {
+        val cursor = ReliableAudioSendCursor(totalBlocks = 60)
+        cursor.updateAuthorization(49)
+        repeat(50) { expected ->
+            val claim = cursor.nextClaim()!!
+            assertEquals(expected, claim.blockIndex)
+            assertFalse(claim.retransmission)
+        }
+        assertNull(cursor.nextClaim())
+        assertTrue(cursor.onStatus(HelmetAudioProtocol.STATUS_SEQUENCE_GAP, 10))
+        repeat(40) { offset ->
+            val claim = cursor.nextClaim()!!
+            assertEquals(10 + offset, claim.blockIndex)
+            assertTrue(claim.retransmission)
+        }
+        assertNull(cursor.nextClaim())
+        cursor.updateAuthorization(59)
+        repeat(10) { expected -> assertEquals(50 + expected, cursor.nextClaim()!!.blockIndex) }
+        assertTrue(cursor.allFreshBlocksSent())
+    }
+
+    @Test
+    fun `stale gap after newer acknowledgement does not trigger duplicate retransmit`() {
+        val cursor = ReliableAudioSendCursor(totalBlocks = 20)
+        cursor.updateAuthorization(19)
+        repeat(20) { cursor.nextClaim() }
+        assertTrue(cursor.onStatus(HelmetAudioProtocol.STATUS_PLAYING, 15))
+        assertTrue(cursor.onStatus(HelmetAudioProtocol.STATUS_SEQUENCE_GAP, 8))
+        assertNull(cursor.nextClaim())
     }
 
     @Test

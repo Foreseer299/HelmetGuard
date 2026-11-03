@@ -43,7 +43,7 @@ class AnnouncementRepository {
 
 class AnnouncementScheduler(
     private val duplicateWindowMs: Long = 60_000,
-    private val maximumQueueSize: Int = 32
+    private val maximumQueueSize: Int = 3
 ) {
     private val queue = PriorityQueue<Announcement>(
         compareByDescending<Announcement> { it.priority.rank }.thenBy { it.createdElapsedMs }
@@ -57,13 +57,30 @@ class AnnouncementScheduler(
         if (previous != null && nowElapsedMs - previous <= duplicateWindowMs) {
             return AnnouncementEvaluation(AnnouncementDecision.DUPLICATE, "EXACT_DUPLICATE")
         }
+        val sameBusiness = item.businessKey?.let { key ->
+            queue.firstOrNull { queued ->
+                queued.businessKey == key && queued.source == item.source && queued.sourcePackage == item.sourcePackage
+            }
+        }
+        if (sameBusiness != null) {
+            if (item.createdElapsedMs <= sameBusiness.createdElapsedMs) {
+                return AnnouncementEvaluation(AnnouncementDecision.DUPLICATE, "STALE_BUSINESS_UPDATE")
+            }
+            queue.remove(sameBusiness)
+        }
         fingerprints[item.fingerprint] = nowElapsedMs
         queue += item
+        var retained = true
         if (queue.size > maximumQueueSize) {
-            val removable = queue.minWithOrNull(compareBy<Announcement> { it.priority.rank }.thenByDescending { it.createdElapsedMs })
-            if (removable != null) queue.remove(removable)
+            val removable = queue.minWithOrNull(compareBy<Announcement> { it.priority.rank }.thenBy { it.createdElapsedMs })
+            if (removable != null) {
+                queue.remove(removable)
+                retained = removable !== item
+            }
         }
-        return AnnouncementEvaluation(AnnouncementDecision.SPEAK, "QUEUED", item)
+        if (!retained) return AnnouncementEvaluation(AnnouncementDecision.FILTERED, "QUEUE_FULL_LOWER_PRIORITY")
+        val reason = if (sameBusiness == null) "QUEUED" else "REPLACED_SAME_BUSINESS_KEY"
+        return AnnouncementEvaluation(AnnouncementDecision.SPEAK, reason, item)
     }
 
     @Synchronized

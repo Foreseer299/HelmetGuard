@@ -12,9 +12,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.BugReport
-import androidx.compose.material.icons.outlined.NotificationsActive
-import androidx.compose.material.icons.outlined.RecordVoiceOver
+import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -47,6 +47,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.FileProvider
 import com.helmet.guard.AppGraph
 import com.helmet.guard.core.audio.LocalTtsSynthesizer
+import com.helmet.guard.core.audio.OfflineTtsEngineInfo
 import com.helmet.guard.domain.ContentDetail
 import com.helmet.guard.domain.RiderEventCategory
 import com.helmet.guard.ui.components.InfoCard
@@ -67,13 +68,18 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
     val calls by graph.preferences.announceCalls.collectAsState(initial = true)
     val sms by graph.preferences.announceSms.collectAsState(initial = true)
     val riderApps by graph.preferences.announceRiderApps.collectAsState(initial = true)
+    val riderIncome by graph.preferences.announceRiderIncome.collectAsState(initial = true)
     val hideCodes by graph.preferences.hideVerificationCodes.collectAsState(initial = true)
     val mutedEvents by graph.preferences.mutedAnnouncementEvents.collectAsState(initial = emptySet())
     val tts = remember { LocalTtsSynthesizer(context) }
     var voices by remember { mutableStateOf<List<android.speech.tts.Voice>>(emptyList()) }
+    var engineInfo by remember { mutableStateOf<OfflineTtsEngineInfo?>(null) }
     var voiceMenu by remember { mutableStateOf(false) }
 
-    LaunchedEffect(tts) { voices = tts.availableChineseVoices() }
+    LaunchedEffect(tts) {
+        voices = tts.availableChineseVoices()
+        engineInfo = tts.offlineEngineInfo()
+    }
     DisposableEffect(tts) { onDispose { tts.shutdown() } }
 
     val notificationAccess = NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
@@ -98,7 +104,7 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
                     OutlinedButton(
                         onClick = { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
                         modifier = Modifier.fillMaxWidth()
-                    ) { Icon(Icons.Outlined.NotificationsActive, null); Text(" 打开通知使用权") }
+                    ) { Icon(Icons.Outlined.Notifications, null); Text(" 打开通知使用权") }
                     Text("头盔动态语音：协议与编码软件原型已加入；需硬件到货后完成加密BLE与实物播放验收。", style = MaterialTheme.typography.bodyMedium)
                 }
             }
@@ -112,8 +118,11 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
                     SettingSwitch("短信", "验证码和敏感数字默认隐藏", sms) {
                         scope.launch { graph.preferences.setAnnouncementSources(calls, it, riderApps) }
                     }
-                    SettingSwitch("骑手应用", "新订单、指派、取消、超时、变更和重要联系", riderApps) {
+                    SettingSwitch("骑手应用", "仅外卖骑手端：新订单、指派、取消、超时、变更和重要联系", riderApps) {
                         scope.launch { graph.preferences.setAnnouncementSources(calls, sms, it) }
+                    }
+                    SettingSwitch("播报骑手收益", "默认开启；只播预计收入、配送费、跑腿费、奖励和补贴，其他金额隐藏", riderIncome) {
+                        scope.launch { graph.preferences.setAnnounceRiderIncome(it) }
                     }
                     SettingSwitch("验证码仅提示", "开启时只提示收到验证码；关闭后验证码通知静音", hideCodes) {
                         scope.launch { graph.preferences.setHideVerificationCodes(it) }
@@ -152,21 +161,32 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
                 }
             }
 
-            item { SectionTitle("TTS 音色", "仅显示手机实际安装的中文语音，可试听后选择") }
+            item { SectionTitle("离线 TTS 音色", "仅显示系统引擎中可确认不依赖网络的中文 Voice") }
             item {
                 InfoCard {
+                    val info = engineInfo
+                    Text(
+                        when {
+                            info == null -> "正在检查系统 TTS…"
+                            info.eligibleChineseVoices > 0 -> "系统离线音色：${info.eligibleChineseVoices} 个（优先使用）"
+                            info.embeddedFallbackAvailable -> "无合格系统音色，将使用应用内 ARM64 离线音色"
+                            !info.trustedSystemEngine -> "当前 TTS 不是系统引擎，动态通知不会交给它"
+                            else -> "未找到可用的离线中文音色"
+                        },
+                        color = if (voices.isNotEmpty() || info?.embeddedFallbackAvailable == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    )
                     Text("当前音色", fontWeight = FontWeight.SemiBold)
                     Button(onClick = { voiceMenu = true }, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Outlined.RecordVoiceOver, null)
-                        Text(" ${voices.firstOrNull { it.name == selectedVoice }?.name ?: "系统默认"}")
+                        Icon(Icons.Outlined.Person, null)
+                        Text(" ${voices.firstOrNull { it.name == selectedVoice }?.name ?: "自动选择离线音色"}")
                     }
                     DropdownMenu(expanded = voiceMenu, onDismissRequest = { voiceMenu = false }) {
-                        DropdownMenuItem(text = { Text("系统默认") }, onClick = {
+                        DropdownMenuItem(text = { Text("自动选择系统离线音色") }, onClick = {
                             voiceMenu = false; scope.launch { graph.preferences.setTtsVoiceName("") }
                         })
                         voices.forEach { voice ->
                             DropdownMenuItem(
-                                text = { Text("${voice.name}${if (voice.isNetworkConnectionRequired) "（需网络）" else "（可离线）"}") },
+                                text = { Text("${voice.name}（系统离线）") },
                                 onClick = { voiceMenu = false; scope.launch { graph.preferences.setTtsVoiceName(voice.name) } }
                             )
                         }
@@ -179,8 +199,9 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
                     Slider(volume.toFloat(), { scope.launch { graph.preferences.setHelmetVolume(it.toInt()) } }, valueRange = 0f..100f)
                     OutlinedButton(
                         onClick = { scope.launch { tts.speakPreview("您有一条新订单，请注意骑行安全", selectedVoice.ifBlank { null }, rate, pitch) } },
+                        enabled = voices.isNotEmpty() || engineInfo?.embeddedFallbackAvailable == true,
                         modifier = Modifier.fillMaxWidth()
-                    ) { Text("在手机上试听") }
+                    ) { Text("在手机上试听离线音色") }
                 }
             }
 
@@ -198,7 +219,7 @@ fun AnnouncementSettingsScreen(graph: AppGraph, onBack: () -> Unit) {
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
-                    ) { Icon(Icons.Outlined.BugReport, null); Text(" 导出脱敏诊断 ZIP") }
+                    ) { Icon(Icons.Outlined.Build, null); Text(" 导出脱敏诊断 ZIP") }
                 }
             }
             item { Spacer(Modifier.height(28.dp)) }
