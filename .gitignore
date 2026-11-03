@@ -16,6 +16,8 @@ gen/
 out/
 build/
 app/build/
+firmware/.pio/
+artifacts/
 .gradle/
 .kotlin/
 

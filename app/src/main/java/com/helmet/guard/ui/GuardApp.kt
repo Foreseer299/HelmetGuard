@@ -27,6 +27,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.helmet.guard.AppGraph
+import com.helmet.guard.ui.screens.AnnouncementSettingsScreen
 import com.helmet.guard.ui.screens.ContactsScreen
 import com.helmet.guard.ui.screens.DeviceScreen
 import com.helmet.guard.ui.screens.HistoryScreen
@@ -90,8 +91,16 @@ fun GuardApp(
             composable("device") { DeviceScreen(graph, requestCorePermissions, startMonitoring, associateCompanion) }
             composable("telemetry") { TelemetryScreen(graph, startMonitoring, runServiceAction) }
             composable("history") { HistoryScreen(graph) }
-            composable("settings") { SettingsScreen(graph, requestCorePermissions, { navController.navigate("contacts") }) }
+            composable("settings") {
+                SettingsScreen(
+                    graph,
+                    requestCorePermissions,
+                    { navController.navigate("contacts") },
+                    { navController.navigate("announcements") }
+                )
+            }
             composable("contacts") { ContactsScreen(graph) { navController.popBackStack() } }
+            composable("announcements") { AnnouncementSettingsScreen(graph) { navController.popBackStack() } }
         }
     }
 }

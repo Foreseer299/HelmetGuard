@@ -2,10 +2,16 @@ package com.helmet.guard
 
 import android.content.Context
 import com.helmet.guard.core.ble.CompanionPairing
+import com.helmet.guard.core.audio.AnnouncementAudioCoordinator
 import com.helmet.guard.core.ble.HelmetBleClient
+import com.helmet.guard.core.call.CallSessionCoordinator
 import com.helmet.guard.core.compatibility.DeviceReliabilityCenter
 import com.helmet.guard.core.detector.AdvancedAccidentDetector
+import com.helmet.guard.core.diagnostics.DiagnosticExporter
+import com.helmet.guard.core.diagnostics.DiagnosticLogger
 import com.helmet.guard.core.location.NativeLocationProvider
+import com.helmet.guard.core.notification.AnnouncementRepository
+import com.helmet.guard.core.notification.AnnouncementSettingsState
 import com.helmet.guard.core.sms.SmsPipeline
 import com.helmet.guard.data.db.GuardDatabase
 import com.helmet.guard.data.prefs.GuardPreferences
@@ -41,10 +47,16 @@ class RuntimeStore {
 class AppGraph(context: Context) {
     private val appContext = context.applicationContext
     val database = GuardDatabase.create(appContext)
+    val diagnostics = DiagnosticLogger(database.logs())
+    val diagnosticExporter = DiagnosticExporter(appContext, database.logs())
     val preferences = GuardPreferences(appContext)
+    val announcementSettings = AnnouncementSettingsState(preferences)
+    val announcements = AnnouncementRepository()
     val ble = HelmetBleClient(appContext)
+    val announcementAudio = AnnouncementAudioCoordinator(appContext, announcements, announcementSettings, ble, diagnostics)
     val companionPairing = CompanionPairing(appContext)
     val detector = AdvancedAccidentDetector()
+    val callSessions = CallSessionCoordinator(announcements)
     val location = NativeLocationProvider(appContext)
     val sms = SmsPipeline(appContext, database)
     val recorder = TelemetryRecorder(appContext, database.telemetry())

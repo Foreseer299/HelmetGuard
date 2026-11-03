@@ -54,7 +54,12 @@ import com.helmet.guard.ui.theme.GuardRed
 import kotlinx.coroutines.launch
 
 @Composable
-fun SettingsScreen(graph: AppGraph, requestPermissions: (afterResult: () -> Unit) -> Unit, openContacts: () -> Unit) {
+fun SettingsScreen(
+    graph: AppGraph,
+    requestPermissions: (afterResult: () -> Unit) -> Unit,
+    openContacts: () -> Unit,
+    openAnnouncements: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val contactsFlow = remember(graph) { graph.database.contacts().observeAll() }
@@ -130,6 +135,18 @@ fun SettingsScreen(graph: AppGraph, requestPermissions: (afterResult: () -> Unit
                     }
                 }
                 Text("双卡手机必须明确选择。应用将使用所选 SIM 发送，并记录短信提交和送达回执。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        item { SectionTitle("骑行播报") }
+        item {
+            InfoCard {
+                SettingLink(
+                    Icons.Outlined.Notifications,
+                    "通知与头盔语音",
+                    "来源、内容程度、TTS音色、音量与诊断",
+                    openAnnouncements
+                )
+                Text("普通通知不会占用事故优先级；验证码、地址和敏感信息默认隐藏。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         item { SectionTitle("事故策略") }

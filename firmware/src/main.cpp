@@ -10,6 +10,7 @@
 #include <string>
 
 #include "BoardConfig.h"
+#include "HelmetAudioProtocol.h"
 #include "HelmetProtocol.h"
 
 namespace {
@@ -18,6 +19,11 @@ constexpr char kServiceUuid[] = "0000FFF0-0000-1000-8000-00805F9B34FB";
 constexpr char kTelemetryUuid[] = "0000FFF1-0000-1000-8000-00805F9B34FB";
 constexpr char kEventUuid[] = "0000FFF2-0000-1000-8000-00805F9B34FB";
 constexpr char kCommandUuid[] = "0000FFF3-0000-1000-8000-00805F9B34FB";
+constexpr char kAudioServiceUuid[] = "8F7A0000-6B1D-4A63-9F2A-4F5E52A21000";
+constexpr char kAudioCapabilitiesUuid[] = "8F7A0001-6B1D-4A63-9F2A-4F5E52A21000";
+constexpr char kAudioControlUuid[] = "8F7A0002-6B1D-4A63-9F2A-4F5E52A21000";
+constexpr char kAudioDataUuid[] = "8F7A0003-6B1D-4A63-9F2A-4F5E52A21000";
+constexpr char kAudioStatusUuid[] = "8F7A0004-6B1D-4A63-9F2A-4F5E52A21000";
 constexpr float kGravity = 9.80665f;
 constexpr float kRadToDeg = 57.2957795f;
 constexpr uint32_t kSampleIntervalMs = 1000UL / HG_SAMPLE_RATE_HZ;
@@ -28,6 +34,18 @@ Preferences preferences;
 NimBLECharacteristic* telemetryCharacteristic = nullptr;
 NimBLECharacteristic* eventCharacteristic = nullptr;
 NimBLECharacteristic* commandCharacteristic = nullptr;
+NimBLECharacteristic* audioCapabilitiesCharacteristic = nullptr;
+NimBLECharacteristic* audioControlCharacteristic = nullptr;
+NimBLECharacteristic* audioDataCharacteristic = nullptr;
+NimBLECharacteristic* audioStatusCharacteristic = nullptr;
+
+// v2.2 software protocol endpoint. I2S output remains disabled until the amplifier/pin map is
+// bench-verified; capabilities explicitly prevent the phone from treating decoded data as played.
+uint32_t audioSessionId = 0;
+uint16_t audioExpectedSequence = 0;
+uint16_t audioAuthorizedThrough = 0xFFFFU;
+uint32_t audioValidBlocks = 0;
+uint32_t audioRejectedBlocks = 0;
 
 bool imuHealthy = false;
 bool calibrated = false;
@@ -35,6 +53,7 @@ bool clientConnected = false;
 uint8_t sequenceNumber = 0;
 uint32_t deviceId = 0;
 uint32_t eventId = 0;
+uint32_t devicePasskey = 0;
 uint32_t epochAtSync = 0;
 uint32_t millisAtSync = 0;
 
@@ -78,6 +97,7 @@ uint32_t lastShortReleaseMs = 0;
 uint8_t pendingClicks = 0;
 
 inline uint8_t nextSequence() { return sequenceNumber++; }
+void clearAudioPrototypeState(uint8_t statusCode);
 
 void setBuzzer(bool enabled) {
     digitalWrite(HG_PIN_BUZZER, enabled == static_cast<bool>(HG_BUZZER_ACTIVE_HIGH) ? HIGH : LOW);
@@ -154,6 +174,7 @@ void sendIncident() {
 }
 
 void startIncident(float peakG, float peakGyro, float stillSeconds) {
+    clearAudioPrototypeState(6);  // Incident traffic preempts and invalidates all audio state.
     eventId = preferences.getUInt("event", 0) + 1U;
     preferences.putUInt("event", eventId);  // Writes only once per event, never per sample.
     incidentPeakG = peakG;
@@ -356,13 +377,89 @@ void processCommand(const uint8_t* data, size_t length) {
     }
 }
 
+void clearAudioPrototypeState(uint8_t statusCode) {
+    audioSessionId = 0;
+    audioExpectedSequence = 0;
+    audioAuthorizedThrough = 0xFFFFU;
+    if (audioStatusCharacteristic != nullptr && clientConnected) {
+        uint8_t status[14] = {helmetguard::audio::kVersion, statusCode};
+        helmetguard::putU32Le(status + 2, 0);
+        helmetguard::putU16Le(status + 6, 0);
+        helmetguard::putU16Le(status + 8, 0xFFFFU);
+        status[10] = 0;  // outputReady=false: no MAX98357A pin map has been bench-verified.
+        status[11] = 0;
+        helmetguard::putU16Le(status + 12, helmetguard::audio::crc16Ccitt(status, 12));
+        audioStatusCharacteristic->setValue(status, sizeof(status));
+        audioStatusCharacteristic->notify();
+    }
+}
+
+void sendAudioPrototypeStatus(uint8_t statusCode) {
+    if (audioStatusCharacteristic == nullptr || !clientConnected) return;
+    uint8_t status[14] = {helmetguard::audio::kVersion, statusCode};
+    helmetguard::putU32Le(status + 2, audioSessionId);
+    helmetguard::putU16Le(status + 6, audioExpectedSequence);
+    helmetguard::putU16Le(status + 8, audioAuthorizedThrough);
+    status[10] = 0;  // Decoding was validated, physical playback is not available in this build.
+    status[11] = 0;
+    helmetguard::putU16Le(status + 12, helmetguard::audio::crc16Ccitt(status, 12));
+    audioStatusCharacteristic->setValue(status, sizeof(status));
+    audioStatusCharacteristic->notify();
+}
+
+void processAudioControl(const uint8_t* data, size_t length) {
+    helmetguard::audio::ControlFrameView frame{};
+    if (!helmetguard::audio::parseControlFrame(data, length, frame)) return;
+    if (frame.opcode == 1 && frame.payloadLength == 0) {  // OPEN_SESSION
+        audioSessionId = frame.sessionId;
+        if (audioSessionId == 0) return;
+        audioExpectedSequence = 0;
+        audioAuthorizedThrough = helmetguard::audio::kRequiredStartupBlocks - 1U;
+        sendAudioPrototypeStatus(0);  // Decoder ready, outputReady flag remains false.
+    } else if (frame.opcode == 3) {  // ABORT_AUDIO
+        clearAudioPrototypeState(7);
+    } else if (frame.opcode == 6) {  // QUERY_STATUS
+        sendAudioPrototypeStatus(0);
+    }
+}
+
+void processAudioData(const uint8_t* data, size_t length) {
+    constexpr size_t kPacketOverhead = 16;
+    if (alarmActive) { ++audioRejectedBlocks; sendAudioPrototypeStatus(6); return; }
+    if (length < kPacketOverhead || data[0] != helmetguard::audio::kVersion) { ++audioRejectedBlocks; return; }
+    if (helmetguard::audio::crc16Ccitt(data, length - 2) != helmetguard::audio::readU16Le(data + length - 2)) {
+        ++audioRejectedBlocks; sendAudioPrototypeStatus(2); return;
+    }
+    const uint32_t sessionId = helmetguard::readU32Le(data + 2);
+    const uint16_t sequence = helmetguard::audio::readU16Le(data + 10);
+    const uint16_t payloadLength = helmetguard::audio::readU16Le(data + 12);
+    if (sessionId == 0 || sessionId != audioSessionId) { ++audioRejectedBlocks; sendAudioPrototypeStatus(3); return; }
+    if (sequence != audioExpectedSequence || helmetguard::audio::forwardDistance(sequence, audioAuthorizedThrough) > 0x7FFFU) {
+        ++audioRejectedBlocks; sendAudioPrototypeStatus(4); return;
+    }
+    if (length != 14U + payloadLength + 2U) { ++audioRejectedBlocks; sendAudioPrototypeStatus(5); return; }
+    helmetguard::audio::AdpcmBlockView block{};
+    int16_t decoded[helmetguard::audio::kBlockSamples] = {};
+    if (!helmetguard::audio::parseAdpcmBlock(data + 14, payloadLength, block) ||
+        !helmetguard::audio::decodeAdpcmBlock(block, decoded, helmetguard::audio::kBlockSamples)) {
+        ++audioRejectedBlocks; sendAudioPrototypeStatus(5); return;
+    }
+    ++audioValidBlocks;
+    audioExpectedSequence = static_cast<uint16_t>(audioExpectedSequence + 1U);
+    // Deliberately do not extend the frontier: without I2S consumption, there is no freed capacity.
+    // This bounds ignored decoded audio to the initial 50-block software-validation window.
+    sendAudioPrototypeStatus(1);  // DECODED_NOT_PLAYED
+}
+
 class ServerCallbacks final : public NimBLEServerCallbacks {
+    uint32_t onPassKeyRequest() override { return devicePasskey; }
     void onConnect(NimBLEServer*) override {
         clientConnected = true;
         Serial.println("BLE client connected");
     }
     void onDisconnect(NimBLEServer*) override {
         clientConnected = false;
+        clearAudioPrototypeState(8);
         NimBLEDevice::startAdvertising();
         Serial.println("BLE client disconnected; advertising restarted");
     }
@@ -375,15 +472,34 @@ class CommandCallbacks final : public NimBLECharacteristicCallbacks {
     }
 };
 
+class AudioControlCallbacks final : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic* characteristic) override {
+        const std::string value = characteristic->getValue();
+        processAudioControl(reinterpret_cast<const uint8_t*>(value.data()), value.size());
+    }
+};
+
+class AudioDataCallbacks final : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic* characteristic) override {
+        const std::string value = characteristic->getValue();
+        processAudioData(reinterpret_cast<const uint8_t*>(value.data()), value.size());
+    }
+};
+
 ServerCallbacks serverCallbacks;
 CommandCallbacks commandCallbacks;
+AudioControlCallbacks audioControlCallbacks;
+AudioDataCallbacks audioDataCallbacks;
 
 void initializeBle() {
     char name[32];
     snprintf(name, sizeof(name), "%s-%04lX", HG_DEVICE_NAME_PREFIX, static_cast<unsigned long>(deviceId & 0xffffU));
     NimBLEDevice::init(name);
-    NimBLEDevice::setMTU(64);
+    NimBLEDevice::setMTU(247);
     NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+    NimBLEDevice::setSecurityAuth(true, true, true);
+    NimBLEDevice::setSecurityPasskey(devicePasskey);
+    NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
     NimBLEServer* server = NimBLEDevice::createServer();
     server->setCallbacks(&serverCallbacks);
     NimBLEService* service = server->createService(kServiceUuid);
@@ -392,6 +508,27 @@ void initializeBle() {
     commandCharacteristic = service->createCharacteristic(kCommandUuid, NIMBLE_PROPERTY::WRITE);
     commandCharacteristic->setCallbacks(&commandCallbacks);
     service->start();
+
+    NimBLEService* audioService = server->createService(kAudioServiceUuid);
+    audioCapabilitiesCharacteristic = audioService->createCharacteristic(
+        kAudioCapabilitiesUuid, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::READ_AUTHEN);
+    audioControlCharacteristic = audioService->createCharacteristic(
+        kAudioControlUuid, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN | NIMBLE_PROPERTY::INDICATE);
+    audioDataCharacteristic = audioService->createCharacteristic(
+        kAudioDataUuid, NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN);
+    audioStatusCharacteristic = audioService->createCharacteristic(kAudioStatusUuid, NIMBLE_PROPERTY::NOTIFY);
+    audioControlCharacteristic->setCallbacks(&audioControlCallbacks);
+    audioDataCharacteristic->setCallbacks(&audioDataCallbacks);
+    uint8_t capabilities[18] = {helmetguard::audio::kVersion, 1, 0x01, 1};
+    helmetguard::putU32Le(capabilities + 4, helmetguard::audio::kSampleRateHz);
+    helmetguard::putU16Le(capabilities + 8, helmetguard::audio::kBlockSamples);
+    helmetguard::putU16Le(capabilities + 10, helmetguard::audio::kRequiredStartupBlocks);
+    helmetguard::putU16Le(capabilities + 12, 136);  // 8-byte header + up to 128 encoded bytes.
+    helmetguard::putU16Le(capabilities + 14, 247);
+    helmetguard::putU16Le(capabilities + 16, helmetguard::audio::crc16Ccitt(capabilities, 16));
+    audioCapabilitiesCharacteristic->setValue(capabilities, sizeof(capabilities));
+    audioService->start();
+
     NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
     advertising->setName(name);
     // Advertise the Bluetooth-base UUID in its 16-bit form. This leaves enough of the
@@ -422,6 +559,14 @@ void setup() {
     deviceId = static_cast<uint32_t>(mac ^ (mac >> 32U));
     preferences.begin("helmetguard", false);
     eventId = preferences.getUInt("event", 0);
+    devicePasskey = preferences.getUInt("passkey", 0);
+    if (devicePasskey < 100000U || devicePasskey > 999999U) {
+        devicePasskey = 100000U + (esp_random() % 900000U);
+        preferences.putUInt("passkey", devicePasskey);
+    }
+    // Prototype provisioning channel only. Production packaging must replace this with a per-device
+    // printed/QR credential; the value is nevertheless used by SMP instead of association alone.
+    Serial.printf("PAIRING PASSKEY: %06lu\n", static_cast<unsigned long>(devicePasskey));
 
     Wire.begin(HG_PIN_I2C_SDA, HG_PIN_I2C_SCL, 400000);
     imuHealthy = mpu.begin(0x68, &Wire);

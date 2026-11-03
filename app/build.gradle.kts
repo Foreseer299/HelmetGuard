@@ -15,10 +15,10 @@ android {
 
     defaultConfig {
         applicationId = "com.helmet.guard"
-        minSdk = 26
+        minSdk = 31
         targetSdk = 35
-        versionCode = 30
-        versionName = "2.1.0"
+        versionCode = 40
+        versionName = "2.2.0-alpha01"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
     }
