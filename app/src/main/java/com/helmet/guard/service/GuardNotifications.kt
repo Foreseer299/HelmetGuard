@@ -46,14 +46,14 @@ object GuardNotifications {
         manager.createNotificationChannels(listOf(monitoring, emergency))
     }
 
-    fun monitoring(context: Context, connection: ConnectionState, recording: Boolean): Notification {
+    fun monitoring(context: Context, connection: ConnectionState, recording: Boolean, monitoringEnabled: Boolean = true): Notification {
         val text = buildString {
             append(connection.message)
             if (recording) append(" · 正在记录实验数据")
         }
         return NotificationCompat.Builder(context, CHANNEL_MONITORING)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("HelmetGuard 正在守护")
+            .setContentTitle(if (monitoringEnabled) "HelmetGuard 正在守护" else "HelmetGuard 设备连接 · 守护未开启")
             .setContentText(text)
             .setContentIntent(openApp(context))
             .setOngoing(true)

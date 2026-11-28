@@ -40,6 +40,8 @@ class HelmetGuardService : Service() {
         graph.runtime.postMessage("后台操作未完成，请检查设备连接和存储空间")
     })
     private val graph by lazy { appGraph }
+    private var lastDiagnosticElapsed = 0L
+    private var lastDetectorLabel = ""
     private var foregroundReady = false
     private var simulationJob: Job? = null
     private val simulationDetector = AdvancedAccidentDetector()
@@ -56,6 +58,10 @@ class HelmetGuardService : Service() {
         }
         scope.launch {
             graph.ble.hardwareIncidents.collect { event ->
+                if (!graph.preferences.monitoringEnabled.first()) {
+                    graph.diagnostics.log("guard", "guard", "hardware_incident", "IGNORED_MONITORING_OFF")
+                    return@collect
+                }
                 val now = System.currentTimeMillis()
                 simulationJob?.cancel()
                 val address = event.deviceAddress ?: graph.ble.state.value.device?.address.orEmpty()
@@ -84,11 +90,11 @@ class HelmetGuardService : Service() {
             }
         }
         scope.launch {
-            combine(graph.ble.state, graph.recorder.state) { connection, recording -> connection to recording.isRecording }
-                .collect { (connection, recording) ->
+            combine(graph.ble.state, graph.recorder.state, graph.preferences.monitoringEnabled) { connection, recording, enabled -> Triple(connection, recording.isRecording, enabled) }
+                .collect { (connection, recording, enabled) ->
                     val manager = getSystemService(android.app.NotificationManager::class.java)
                     runCatching {
-                        manager?.notify(GuardNotifications.MONITORING_ID, GuardNotifications.monitoring(this@HelmetGuardService, connection, recording))
+                        manager?.notify(GuardNotifications.MONITORING_ID, GuardNotifications.monitoring(this@HelmetGuardService, connection, recording, enabled))
                     }
                 }
         }
@@ -97,7 +103,13 @@ class HelmetGuardService : Service() {
                 .map { state -> state.device?.takeIf { state.phase == ConnectionPhase.READY }?.let { it.address to it.name } }
                 .distinctUntilChanged()
                 .collect { readyDevice ->
-                    readyDevice?.let { (address, name) -> graph.preferences.bindDevice(address, name) }
+                    readyDevice?.let { (address, name) ->
+                        graph.preferences.bindDevice(address, name)
+                        if (graph.preferences.autoStartOnConnect.first()) {
+                            graph.preferences.setMonitoringEnabled(true)
+                            graph.diagnostics.log("guard", "guard", "monitoring", "AUTO_STARTED")
+                        }
+                    }
                 }
         }
         scope.launch {
@@ -118,12 +130,21 @@ class HelmetGuardService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!foregroundReady) return START_NOT_STICKY
-        when (intent?.action ?: ACTION_START) {
+        when (intent?.action ?: ACTION_RESTORE) {
             ACTION_START -> scope.launch {
+                graph.diagnostics.log("guard", "guard", "monitoring", "MANUAL_STARTED")
                 graph.preferences.setMonitoringEnabled(true)
                 graph.preferences.boundAddress.first()?.let { graph.ble.reconnect(it) }
             }
+            ACTION_CONNECT_ONLY, ACTION_RESTORE -> scope.launch {
+                val enabled = graph.preferences.monitoringEnabled.first()
+                graph.diagnostics.log("guard", "guard", "service", if (enabled) "MONITORING" else "CONNECTION_ONLY")
+                if (intent == null) graph.preferences.boundAddress.first()?.let { graph.ble.reconnect(it) }
+            }
             ACTION_STOP -> scope.launch {
+                graph.detector.reset()
+                graph.runtime.updateDetector(com.helmet.guard.domain.DetectorSnapshot(label = "守护未开启"))
+                graph.diagnostics.log("guard", "guard", "monitoring", "STOPPED")
                 graph.preferences.setMonitoringEnabled(false)
                 simulationJob?.cancel()
                 graph.recorder.stop()
@@ -150,7 +171,20 @@ class HelmetGuardService : Service() {
 
     private suspend fun processSample(sample: TelemetrySample, simulation: Boolean) {
         val engine = if (simulation) simulationDetector else graph.detector
-        val result = engine.process(sample, simulation)
+        val enabled = simulation || graph.preferences.monitoringEnabled.first()
+        val result = if (enabled) engine.process(sample, simulation) else {
+            engine.reset()
+            com.helmet.guard.domain.DetectorResult(com.helmet.guard.domain.DetectorSnapshot(label = "守护未开启"))
+        }
+        if (sample.receivedElapsedMs - lastDiagnosticElapsed >= 60_000 || result.snapshot.label != lastDetectorLabel) {
+            lastDiagnosticElapsed = sample.receivedElapsedMs
+            lastDetectorLabel = result.snapshot.label
+            graph.diagnostics.log("guard", "detector", "sample", result.snapshot.stage.name, metrics = mapOf(
+                "monitoring" to enabled, "simulation" to simulation, "imuHealthy" to sample.imuHealthy,
+                "calibrated" to sample.calibrated, "accelerationG" to sample.accelerationG,
+                "angularSpeedDps" to sample.angularSpeedDps, "confidence" to result.snapshot.confidence,
+                "rejection" to result.snapshot.lastRejection?.name))
+        }
         graph.runtime.update(sample, result.snapshot)
         result.incident?.let {
             engine.markCountdownActive()
@@ -180,7 +214,7 @@ class HelmetGuardService : Service() {
     }
 
     private fun enterForeground(includeLocation: Boolean): Boolean {
-        val notification = GuardNotifications.monitoring(this, graph.ble.state.value, graph.recorder.state.value.isRecording)
+        val notification = GuardNotifications.monitoring(this, graph.ble.state.value, graph.recorder.state.value.isRecording, false)
         val result = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
@@ -198,6 +232,8 @@ class HelmetGuardService : Service() {
     }
 
     companion object {
+        private const val ACTION_RESTORE = "com.helmet.guard.action.RESTORE"
+        const val ACTION_CONNECT_ONLY = "com.helmet.guard.action.CONNECT_ONLY"
         const val ACTION_START = "com.helmet.guard.action.START"
         const val ACTION_STOP = "com.helmet.guard.action.STOP"
         const val ACTION_SAFE = "com.helmet.guard.action.SAFE"
