@@ -154,7 +154,7 @@ fun HistoryScreen(graph: AppGraph) {
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                "${session.deviceName} · ${channelText(session)}${if (session.isSimulation) " · 模拟" else ""}",
+                                "${session.deviceName} · ${channelText(session)}${if (session.isSimulation) " · 模拟" else ""}${if (session.eventSummary.isNotBlank()) " · ${session.eventSummary}" else ""}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.weight(1f)
@@ -329,6 +329,18 @@ private fun SessionDetailDialog(
 ) {
     val acceleration = rows.mapNotNull { it.accelerationG }
     val gyro = rows.mapNotNull { it.angularSpeedDps }
+    val taggedCounts = remember(rows) {
+        rows.filter { !it.eventTag.isNullOrBlank() }
+            .groupBy { it.eventMarkerId to it.eventTag.orEmpty() }
+            .map { (_, group) ->
+                val tag = group.first().eventTag.orEmpty()
+                val peak = group.maxOfOrNull { it.accelerationG ?: 1f } ?: 1f
+                "$tag（峰值 %.2fg · %d帧）".format(peak, group.size)
+            }
+    }
+    val alarmRows = remember(rows) {
+        rows.filter { !it.alarmTriggered.isNullOrBlank() }
+    }
     AlertDialog(
         onDismissRequest = dismiss,
         shape = RoundedCornerShape(24.dp),
@@ -336,6 +348,43 @@ private fun SessionDetailDialog(
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("${session.sampleCount} 帧 · ${duration(session)} · ${formatTime(session.startedAtMs)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (alarmRows.isNotEmpty()) {
+                    Surface(
+                        color = GuardRed.copy(alpha = 0.08f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text("报警触发记录（共 ${alarmRows.size} 次）", style = MaterialTheme.typography.labelMedium, color = GuardRed)
+                            alarmRows.take(8).forEach { r ->
+                                val src = when (r.alarmTriggered) {
+                                    "HELMET_HARDWARE" -> "头盔硬件触发"
+                                    "PHONE_ALGORITHM" -> "手机算法触发"
+                                    "PHONE_AND_HARDWARE" -> "手机+头盔同时触发"
+                                    else -> r.alarmTriggered.orEmpty()
+                                }
+                                Text(
+                                    "• $src · %.2fg${r.eventTag?.let { " · 标签[$it]" }.orEmpty()}".format(r.accelerationG ?: r.impactPeakG ?: 1f),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+                }
+                if (taggedCounts.isNotEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text("已标定路况波动", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                            taggedCounts.forEach { line ->
+                                Text("• $line", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
                 if (loading) Text("正在读取数据…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (loadError) Text("数据读取失败，请关闭后重新打开。", color = MaterialTheme.colorScheme.error)
                 Text("加速度曲线", fontWeight = FontWeight.SemiBold)

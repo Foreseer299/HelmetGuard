@@ -80,6 +80,13 @@ class IncidentCoordinator(
             var attemptedEventId: Long? = null
             try {
                 mutex.withLock {
+                    if (!incoming.isSimulation && incoming.source != IncidentSource.MANUAL && preferences.testModeEnabled.first()) {
+                        incoming.hardware?.let {
+                            acknowledgeHardware(it)
+                            cancelHardware(it)
+                        }
+                        return@withLock
+                    }
                     val candidate = incoming.copy(eventId = maxOf(System.currentTimeMillis(), (database.accidents().maxEventId() ?: 0L) + 1))
                     val hardware = candidate.hardware
                     if (hardware != null) {
@@ -166,6 +173,11 @@ class IncidentCoordinator(
                     val record = database.accidents().byId(it)
                     database.accidents().updateStage(it, EmergencyStage.CANCELLED.name, "用户确认安全并取消")
                     record?.hardwareIdentity()?.let { hardware -> cancelHardware(hardware) }
+                    if (!current.isSimulation) {
+                        val count = preferences.incrementFalseAlarmCount()
+                        val mode = preferences.sensitivityMode.first()
+                        context.appGraph.thresholdSync.reportFalseAlarm(mode, count, record?.peakAccelerationG ?: 0f)
+                    }
                 }
                 currentState = current.copy(stage = EmergencyStage.CANCELLED, secondsLeft = 0, detail = "已确认安全，本次不会发送求救短信", canCancel = false)
                 notifyState()

@@ -33,6 +33,7 @@ object HelmetProtocol {
     const val CMD_FIND: Byte = 0x03
     const val CMD_CALIBRATE: Byte = 0x04
     const val CMD_SYNC_TIME: Byte = 0x05
+    const val CMD_SET_SENSITIVITY: Byte = 0x06 // Reserved for hardware threshold profile sync
 }
 
 data class ProtocolFrame(

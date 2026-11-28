@@ -40,4 +40,41 @@ class DatabaseMigrationTest {
             }
         } finally { context.deleteDatabase(name) }
     }
+
+    @Test fun upgradingToV4PreservesSessionsAndSamplesAndAddsTaggingColumns() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "migration-v4-regression.db"
+        context.deleteDatabase(name)
+        fun open(version: Int) = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context).name(name).callback(
+                object : SupportSQLiteOpenHelper.Callback(version) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE telemetry_sessions(id INTEGER PRIMARY KEY NOT NULL, notes TEXT NOT NULL)")
+                        db.execSQL("CREATE TABLE telemetry_samples(id INTEGER PRIMARY KEY NOT NULL, sessionId INTEGER NOT NULL)")
+                        db.execSQL("INSERT INTO telemetry_sessions VALUES (7, '保留会话')")
+                        db.execSQL("INSERT INTO telemetry_samples VALUES (11, 7)")
+                    }
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                        GuardDatabase.MIGRATION_3_4.migrate(db)
+                    }
+                }
+            ).build()
+        )
+        try {
+            open(3).use { it.writableDatabase }
+            open(4).use { helper ->
+                helper.writableDatabase.query("SELECT notes, eventSummary FROM telemetry_sessions WHERE id=7").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals("保留会话", c.getString(0))
+                    assertEquals("", c.getString(1))
+                }
+                helper.writableDatabase.query("SELECT eventTag, alarmTriggered, jerkGps FROM telemetry_samples WHERE id=11").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertTrue(c.isNull(0))
+                    assertTrue(c.isNull(1))
+                    assertTrue(c.isNull(2))
+                }
+            }
+        } finally { context.deleteDatabase(name) }
+    }
 }

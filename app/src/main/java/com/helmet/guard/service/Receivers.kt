@@ -17,8 +17,10 @@ class BootReceiver : BroadcastReceiver() {
         val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                if (context.appGraph.preferences.monitoringEnabled.first()) {
-                    val service = Intent(context, HelmetGuardService::class.java).setAction(HelmetGuardService.ACTION_START)
+                if (context.appGraph.preferences.monitoringEnabled.first() || context.appGraph.preferences.testModeEnabled.first()) {
+                    val service = Intent(context, HelmetGuardService::class.java).setAction(
+                        if (context.appGraph.preferences.monitoringEnabled.first()) HelmetGuardService.ACTION_START else HelmetGuardService.ACTION_SYNC_TEST_MODE
+                    )
                     runCatching { ContextCompat.startForegroundService(context, service) }
                 }
                 context.appGraph.incidents.restorePending()
@@ -29,9 +31,13 @@ class BootReceiver : BroadcastReceiver() {
 
 class AlertActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != HelmetGuardService.ACTION_SAFE && intent.action != HelmetGuardService.ACTION_SEND_NOW) return
+        val act = intent.action ?: return
+        if (act != HelmetGuardService.ACTION_SAFE &&
+            act != HelmetGuardService.ACTION_SEND_NOW &&
+            act != HelmetGuardService.ACTION_DISABLE_TEST_MODE
+        ) return
         val service = Intent(context, HelmetGuardService::class.java).apply {
-            action = intent.action
+            action = act
             putExtra(HelmetGuardService.EXTRA_EVENT_ID, intent.getLongExtra(HelmetGuardService.EXTRA_EVENT_ID, -1L))
         }
         runCatching { ContextCompat.startForegroundService(context, service) }

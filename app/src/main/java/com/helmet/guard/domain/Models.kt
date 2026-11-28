@@ -116,7 +116,14 @@ data class DetectorConfig(
     val maximumSampleGapMs: Long = 500
 )
 
+enum class SensitivityMode(val displayName: String, val shortDesc: String) {
+    RELAXED("宽松模式", "防误报优先 · 适合坑坎颠簸路况"),
+    BALANCED("中等模式", "标准均衡 · 日常通勤推荐"),
+    STRICT("严格模式", "高灵敏响应 · 适合平缓路面或灵敏测试")
+}
+
 enum class RecordingLabel(val displayName: String) {
+    ROAD_SURVEY("路测连续采集"),
     NORMAL_RIDE("正常骑行"), SPEED_BUMP("减速带"), EMERGENCY_BRAKE("急刹车"),
     HELMET_DROP("头盔掉落"), CRASH_TEST("碰撞实验"), OTHER("其他")
 }
@@ -131,6 +138,18 @@ data class RecordingChannels(
     val hasAny: Boolean get() = acceleration || gyroscope || attitude || deviceState || detectorFeatures
 }
 
+data class EventMarkerSummary(
+    val markerId: Int,
+    val tag: String,
+    val tappedAtMs: Long,
+    val peakAtMs: Long,
+    val peakAccG: Float,
+    val frameCount: Int,
+    val pendingForward: Boolean = false
+) {
+    val offsetSeconds: Float get() = (tappedAtMs - peakAtMs) / 1_000f
+}
+
 data class RecordingSession(
     val id: Long,
     val startedAtMs: Long,
@@ -140,7 +159,8 @@ data class RecordingSession(
     val channels: RecordingChannels,
     val sampleCount: Int,
     val deviceName: String,
-    val isSimulation: Boolean
+    val isSimulation: Boolean,
+    val eventSummary: String = ""
 )
 
 data class RecordingState(
@@ -148,7 +168,10 @@ data class RecordingState(
     val startedAtMs: Long? = null,
     val sampleCount: Int = 0,
     val channels: RecordingChannels = RecordingChannels(),
-    val label: RecordingLabel = RecordingLabel.NORMAL_RIDE
+    val label: RecordingLabel = RecordingLabel.ROAD_SURVEY,
+    val markers: List<EventMarkerSummary> = emptyList(),
+    val suppressedAlerts: Int = 0,
+    val pendingForwardTag: String? = null
 ) {
     val isRecording: Boolean get() = activeSessionId != null
 }

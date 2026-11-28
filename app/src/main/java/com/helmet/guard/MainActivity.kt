@@ -69,6 +69,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         lifecycleScope.launch {
             if (appGraph.preferences.announcementsEnabled.first()) com.helmet.guard.service.AnnouncementService.start(this@MainActivity)
+            if (appGraph.preferences.testModeEnabled.first()) startGuardService(HelmetGuardService.ACTION_SYNC_TEST_MODE)
             syncSystemHelmetConnection()
         }
     }

@@ -7,6 +7,9 @@ import com.helmet.guard.core.ble.HelmetBleClient
 import com.helmet.guard.core.call.CallSessionCoordinator
 import com.helmet.guard.core.compatibility.DeviceReliabilityCenter
 import com.helmet.guard.core.detector.AdvancedAccidentDetector
+import com.helmet.guard.core.detector.ReservedThresholdSyncGateway
+import com.helmet.guard.core.detector.ThresholdSyncGateway
+import com.helmet.guard.core.detector.toDetectorConfig
 import com.helmet.guard.core.diagnostics.DiagnosticExporter
 import com.helmet.guard.core.diagnostics.DiagnosticLogger
 import com.helmet.guard.core.location.NativeLocationProvider
@@ -101,6 +104,7 @@ class AppGraph(context: Context) {
     val announcementAudio = AnnouncementAudioCoordinator(appContext, announcements, announcementSettings, ble, diagnostics)
     val companionPairing = CompanionPairing(appContext)
     val detector = AdvancedAccidentDetector()
+    val thresholdSync: ThresholdSyncGateway = ReservedThresholdSyncGateway(diagnostics)
     val callSessions = CallSessionCoordinator(announcements) { announcementSettings.state.value.profile() }
     val location = NativeLocationProvider(appContext)
     val sms = SmsPipeline(appContext, database)
@@ -123,6 +127,17 @@ class AppGraph(context: Context) {
         diagnosticScope.launch {
             preferences.autoStartOnConnect.distinctUntilChanged().collect { enabled ->
                 diagnostics.log("app", "guard", "auto_start_preference", if (enabled) "ENABLED" else "DISABLED")
+            }
+        }
+        diagnosticScope.launch {
+            preferences.sensitivityMode.distinctUntilChanged().collect { mode ->
+                detector.updateConfig(mode.toDetectorConfig())
+                diagnostics.log("app", "detector", "sensitivity_mode", mode.name)
+            }
+        }
+        diagnosticScope.launch {
+            preferences.testModeEnabled.distinctUntilChanged().collect { testMode ->
+                diagnostics.log("app", "guard", "test_collection_mode", if (testMode) "ENABLED" else "DISABLED")
             }
         }
     }

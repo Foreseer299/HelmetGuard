@@ -8,7 +8,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.*
@@ -20,8 +23,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.helmet.guard.AppGraph
 import com.helmet.guard.core.detector.MockScenario
+import com.helmet.guard.core.detector.ThresholdSyncPayload
+import com.helmet.guard.core.detector.toDetectorConfig
+import com.helmet.guard.data.prefs.GuardPreferences
 import com.helmet.guard.domain.RecordingChannels
 import com.helmet.guard.domain.RecordingLabel
+import com.helmet.guard.domain.SensitivityMode
 import com.helmet.guard.service.HelmetGuardService
 import com.helmet.guard.ui.components.*
 import com.helmet.guard.ui.theme.GuardBlue
@@ -33,6 +40,7 @@ import com.helmet.guard.ui.theme.GuardRed
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TelemetryScreen(
     graph: AppGraph,
@@ -41,7 +49,14 @@ fun TelemetryScreen(
 ) {
     val recording by graph.recorder.state.collectAsState()
     val connection by graph.ble.state.collectAsState()
-    var showRecordDialog by remember { mutableStateOf(false) }
+    val testMode by graph.preferences.testModeEnabled.collectAsState(initial = false)
+    val sensitivityMode by graph.preferences.sensitivityMode.collectAsState(initial = SensitivityMode.BALANCED)
+    val recentFalseAlarms by graph.preferences.recentFalseAlarmCount.collectAsState(initial = 0)
+    val syncState by graph.thresholdSync.state.collectAsState()
+    val eventTags by graph.preferences.eventTags.collectAsState(initial = GuardPreferences.DEFAULT_EVENT_TAGS)
+
+    var showSpecialRecordDialog by remember { mutableStateOf(false) }
+    var showTagManagerDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     LazyColumn(
@@ -50,28 +65,197 @@ fun TelemetryScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item(key = "header") {
-            TelemetryHeader(graph = graph, recordingActive = recording.isRecording, sampleCount = recording.sampleCount)
+            TelemetryHeader(
+                graph = graph,
+                recordingActive = recording.isRecording,
+                sampleCount = recording.sampleCount,
+                testMode = testMode
+            )
         }
 
-        item(key = "record-btn") {
-            if (recording.isRecording) {
-                Button(
-                    onClick = { scope.launch { graph.recorder.stop() } },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = GuardRed)
+        // Unified Data Collection, Test Silence Mode & Dual-Tagging Workbench (matches InfoCard style)
+        item(key = "collection-workbench") {
+            InfoCard {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Icon(Icons.Outlined.Close, null, modifier = Modifier.size(19.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("停止并保存实验记录（${recording.sampleCount} 帧）", fontWeight = FontWeight.Bold)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("测试采集模式", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (testMode) "通知栏常驻提醒中 · 不报警不发短信（仅手动关闭）"
+                            else "人工路测搜集数据时开启，屏蔽报警倒计时与发短信",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (testMode) GuardCyan else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = testMode,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                graph.preferences.setTestModeEnabled(enabled)
+                                if (enabled) {
+                                    runServiceAction(HelmetGuardService.ACTION_SYNC_TEST_MODE) {}
+                                } else {
+                                    runServiceAction(HelmetGuardService.ACTION_DISABLE_TEST_MODE) {}
+                                }
+                            }
+                        }
+                    )
                 }
-            } else {
-                Button(
-                    onClick = { showRecordDialog = true },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth().height(48.dp)
-                ) {
-                    Text("开始参数记录", fontWeight = FontWeight.Bold)
+
+                RefinedDivider()
+
+                if (!recording.isRecording) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = {
+                                runServiceAction(HelmetGuardService.ACTION_CONNECT_ONLY) {}
+                                scope.launch {
+                                    graph.recorder.start(
+                                        label = RecordingLabel.ROAD_SURVEY,
+                                        notes = "路测连续采集",
+                                        channels = RecordingChannels(),
+                                        deviceName = connection.device?.name ?: "未连接/待机",
+                                        isSimulation = false
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1.4f).height(48.dp)
+                        ) {
+                            Text("开始参数记录", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { showSpecialRecordDialog = true },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).height(48.dp)
+                        ) {
+                            Text("专项短实验", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "连续记录支持骑行前后点标签自动锁定波动；短实验适合碰撞等单次测试",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = { showTagManagerDialog = true },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                        ) {
+                            Text("管理标签")
+                        }
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                StatusPill("${recording.label.displayName} · ${recording.sampleCount} 帧", GuardRed)
+                                if (recording.suppressedAlerts > 0) {
+                                    StatusPill("已拦截 ${recording.suppressedAlerts} 次报警", GuardCyan)
+                                }
+                            }
+                            Text(
+                                "过坎/急刹前后随时点下方标签，自动对齐最近一次大波动",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Button(
+                            onClick = { scope.launch { graph.recorder.stop() } },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = GuardRed),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Outlined.Close, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("停止保存", fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    FlowRow(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        eventTags.forEach { tag ->
+                            val isPending = recording.pendingForwardTag == tag
+                            FilledTonalButton(
+                                onClick = {
+                                    scope.launch {
+                                        val feedback = graph.recorder.markRoadEvent(tag)
+                                        graph.runtime.postMessage(feedback)
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = if (isPending) {
+                                    ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = GuardOrange.copy(alpha = 0.18f),
+                                        contentColor = GuardOrange
+                                    )
+                                } else ButtonDefaults.filledTonalButtonColors(),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                            ) {
+                                Text(if (isPending) "⏳ $tag" else tag, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { showTagManagerDialog = true },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Outlined.Edit, null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("增改")
+                        }
+                    }
+
+                    if (recording.markers.isNotEmpty()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                recording.markers.take(4).forEach { marker ->
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            if (marker.pendingForward) "• [${marker.tag}] 正在捕获前方波动…"
+                                            else "• [${marker.tag}] 峰值 %.2fg · 对齐 %.1fs 前（%d帧）".format(
+                                                marker.peakAccG,
+                                                marker.offsetSeconds.coerceAtLeast(0f),
+                                                marker.frameCount
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(
+                                            onClick = { scope.launch { graph.recorder.undoMarker(marker.markerId) } },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(24.dp)
+                                        ) {
+                                            Text("撤销", style = MaterialTheme.typography.labelSmall, color = GuardRed)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -82,6 +266,68 @@ fun TelemetryScreen(
 
         item(key = "attitude-features") {
             TelemetryAttitudeAndFeatures(graph = graph)
+        }
+
+        // Sensitivity Mode & Reserved Cloud/Firmware Sync Section inside the Lab / Threshold area
+        item(key = "sensitivity-card") {
+            val cfg = sensitivityMode.toDetectorConfig()
+            InfoCard {
+                SectionTitle("触发阈值模式", syncState.label) {
+                    StatusPill(sensitivityMode.displayName, GuardBlue)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SensitivityMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = sensitivityMode == mode,
+                            onClick = {
+                                scope.launch {
+                                    graph.preferences.setSensitivityMode(mode)
+                                    graph.thresholdSync.syncProfile(ThresholdSyncPayload(mode, mode.toDetectorConfig(), 0))
+                                }
+                            },
+                            label = { Text(mode.displayName) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Text(
+                    "${sensitivityMode.shortDesc}（冲击 ≥ %.1fg · 强冲击 ≥ %.1fg · 旋转 ≥ %.0f°/s · 触发分 %.2f）".format(
+                        cfg.impactThresholdG,
+                        cfg.hardImpactThresholdG,
+                        cfg.rotationThresholdDps,
+                        cfg.triggerScore
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (recentFalseAlarms >= 3 && sensitivityMode != SensitivityMode.RELAXED) {
+                    Surface(
+                        color = GuardOrange.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                "近期已累计 $recentFalseAlarms 次误触发，建议切换为宽松模式",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = GuardOrange,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = {
+                                scope.launch {
+                                    val target = if (sensitivityMode == SensitivityMode.STRICT) SensitivityMode.BALANCED else SensitivityMode.RELAXED
+                                    graph.preferences.setSensitivityMode(target)
+                                    graph.thresholdSync.syncProfile(ThresholdSyncPayload(target, target.toDetectorConfig(), 0))
+                                }
+                            }) { Text("一键切换") }
+                        }
+                    }
+                }
+            }
         }
 
         item(key = "lab-title") { RefinedSection("算法模拟演练", "断开头盔后可回放标准实验波形，绝不会发送真实短信") }
@@ -122,27 +368,38 @@ fun TelemetryScreen(
                     Spacer(Modifier.width(6.dp))
                     Text("运行：${MockScenario.CRASH.displayName}（触发演练倒计时）", fontWeight = FontWeight.SemiBold)
                 }
-                RefinedNote("减速带与头盔掉落用于验证误报排除；如需导出波形，请先开启上方“开始参数记录”并勾选“标记为模拟数据”。")
+                RefinedNote("减速带与头盔掉落用于验证误报排除；如需录制模拟曲线，请点击上方“专项短实验”并勾选“标记为模拟数据”。")
             }
         }
     }
 
-    if (showRecordDialog) {
-        RecordingDialog(
-            onDismiss = { showRecordDialog = false },
+    if (showSpecialRecordDialog) {
+        SpecialExperimentRecordingDialog(
+            onDismiss = { showSpecialRecordDialog = false },
             onStart = { label, notes, channels, simulation ->
-                showRecordDialog = false
-                startMonitoring()
+                showSpecialRecordDialog = false
+                if (simulation) startMonitoring() else runServiceAction(HelmetGuardService.ACTION_CONNECT_ONLY) {}
                 scope.launch {
                     graph.recorder.start(label, notes, channels, connection.device?.name ?: "未连接/模拟", simulation)
                 }
             }
         )
     }
+
+    if (showTagManagerDialog) {
+        EventTagManagerDialog(
+            currentTags = eventTags,
+            onDismiss = { showTagManagerDialog = false },
+            onSave = { updated ->
+                scope.launch { graph.preferences.saveEventTags(updated) }
+                showTagManagerDialog = false
+            }
+        )
+    }
 }
 
 @Composable
-private fun TelemetryHeader(graph: AppGraph, recordingActive: Boolean, sampleCount: Int) {
+private fun TelemetryHeader(graph: AppGraph, recordingActive: Boolean, sampleCount: Int, testMode: Boolean) {
     val sample by graph.runtime.telemetry.collectAsState()
     var active by remember { mutableStateOf(false) }
     LaunchedEffect(sample?.receivedElapsedMs) {
@@ -166,11 +423,13 @@ private fun TelemetryHeader(graph: AppGraph, recordingActive: Boolean, sampleCou
             StatusPill(
                 when {
                     recordingActive -> "记录 $sampleCount 帧"
+                    testMode -> "测试模式"
                     active -> "实时传输"
                     else -> "等待设备"
                 },
                 when {
                     recordingActive -> GuardRed
+                    testMode -> GuardCyan
                     active -> GuardGreen
                     else -> GuardOrange
                 }
@@ -270,13 +529,103 @@ private fun TelemetryAttitudeAndFeatures(graph: AppGraph) {
     }
 }
 
+@Composable
+private fun EventTagManagerDialog(
+    currentTags: List<String>,
+    onDismiss: () -> Unit,
+    onSave: (List<String>) -> Unit
+) {
+    var tags by remember(currentTags) { mutableStateOf(currentTags) }
+    var newTag by remember { mutableStateOf("") }
+    var editingIndex by remember { mutableStateOf<Int?>(null) }
+    var editingText by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(24.dp),
+        title = { Text("自定义路况打标") },
+        text = {
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "预设或增改骑行路况标签；骑行遇到坑坎、减速带前后点按即可自动对齐波动峰值。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = newTag,
+                        onValueChange = { newTag = it.take(12) },
+                        label = { Text("新增标签（如：石板路）") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        enabled = newTag.isNotBlank() && newTag.trim() !in tags,
+                        onClick = {
+                            tags = tags + newTag.trim()
+                            newTag = ""
+                        }
+                    ) {
+                        Icon(Icons.Outlined.Add, null, modifier = Modifier.size(18.dp))
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                tags.forEachIndexed { idx, tag ->
+                    if (editingIndex == idx) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(
+                                value = editingText,
+                                onValueChange = { editingText = it.take(12) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = {
+                                val cleaned = editingText.trim()
+                                if (cleaned.isNotEmpty()) {
+                                    tags = tags.toMutableList().also { it[idx] = cleaned }.distinct()
+                                }
+                                editingIndex = null
+                            }) { Text("确定") }
+                        }
+                    } else {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(tag, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            Row {
+                                IconButton(
+                                    onClick = { editingIndex = idx; editingText = tag },
+                                    modifier = Modifier.size(32.dp)
+                                ) { Icon(Icons.Outlined.Edit, "修改", modifier = Modifier.size(17.dp)) }
+                                if (tags.size > 1) {
+                                    IconButton(
+                                        onClick = { tags = tags.filterIndexed { i, _ -> i != idx } },
+                                        modifier = Modifier.size(32.dp)
+                                    ) { Icon(Icons.Outlined.Delete, "删除", tint = GuardRed, modifier = Modifier.size(17.dp)) }
+                                }
+                            }
+                        }
+                    }
+                }
+                TextButton(onClick = { tags = GuardPreferences.DEFAULT_EVENT_TAGS }) {
+                    Text("恢复默认预设")
+                }
+            }
+        },
+        confirmButton = { Button(onClick = { onSave(tags) }) { Text("保存") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RecordingDialog(
+private fun SpecialExperimentRecordingDialog(
     onDismiss: () -> Unit,
     onStart: (RecordingLabel, String, RecordingChannels, Boolean) -> Unit
 ) {
-    var label by remember { mutableStateOf(RecordingLabel.NORMAL_RIDE) }
+    var label by remember { mutableStateOf(RecordingLabel.CRASH_TEST) }
     var notes by remember { mutableStateOf("") }
     var acceleration by remember { mutableStateOf(true) }
     var gyroscope by remember { mutableStateOf(true) }
@@ -285,16 +634,22 @@ private fun RecordingDialog(
     var features by remember { mutableStateOf(true) }
     var simulation by remember { mutableStateOf(false) }
     val channels = RecordingChannels(acceleration, gyroscope, attitude, device, features)
+    val specialLabels = remember { RecordingLabel.entries.filter { it != RecordingLabel.ROAD_SURVEY } }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(24.dp),
-        title = { Text("新建实验记录") },
+        title = { Text("新建专项实验记录") },
         text = {
             Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "适合专门进行的单次碰撞、摔头盔等短期实验（整段记录归为同一场景）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Text("场景标签", fontWeight = FontWeight.SemiBold)
                 FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RecordingLabel.entries.forEach {
+                    specialLabels.forEach {
                         FilterChip(selected = label == it, onClick = { label = it }, label = { Text(it.displayName) })
                     }
                 }

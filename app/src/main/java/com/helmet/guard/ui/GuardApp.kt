@@ -133,7 +133,8 @@ fun GuardApp(
                     graph,
                     requestCorePermissions,
                     { navController.navigate("contacts") },
-                    { navController.navigate("announcements") }
+                    { navController.navigate("announcements") },
+                    runServiceAction
                 )
             }
             composable("contacts") { ContactsScreen(graph) { navController.popBackStack() } }

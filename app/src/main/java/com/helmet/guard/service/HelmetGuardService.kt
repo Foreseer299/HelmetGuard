@@ -58,6 +58,22 @@ class HelmetGuardService : Service() {
         }
         scope.launch {
             graph.ble.hardwareIncidents.collect { event ->
+                val testMode = graph.preferences.testModeEnabled.first()
+                graph.recorder.recordSuppressedHardwareAlert("HELMET_HARDWARE")
+                if (testMode) {
+                    val address = event.deviceAddress ?: graph.ble.state.value.device?.address.orEmpty()
+                    if (graph.ble.state.value.device?.address == address) {
+                        graph.ble.acknowledge(event.eventId)
+                        graph.ble.cancelAlarm(event.eventId)
+                    }
+                    val count = graph.preferences.incrementFalseAlarmCount()
+                    val mode = graph.preferences.sensitivityMode.first()
+                    graph.thresholdSync.reportFalseAlarm(mode, count, event.peakAccelerationG)
+                    graph.diagnostics.log("guard", "guard", "hardware_incident", "SUPPRESSED_TEST_MODE",
+                        metrics = mapOf("peakG" to event.peakAccelerationG, "peakGyro" to event.peakAngularSpeedDps))
+                    graph.runtime.postMessage("测试采集模式：已记录一次头盔报警触发（%.2fg），未进入倒计时".format(event.peakAccelerationG))
+                    return@collect
+                }
                 if (!graph.preferences.monitoringEnabled.first()) {
                     graph.diagnostics.log("guard", "guard", "hardware_incident", "IGNORED_MONITORING_OFF")
                     return@collect
@@ -90,13 +106,26 @@ class HelmetGuardService : Service() {
             }
         }
         scope.launch {
-            combine(graph.ble.state, graph.recorder.state, graph.preferences.monitoringEnabled) { connection, recording, enabled -> Triple(connection, recording.isRecording, enabled) }
-                .collect { (connection, recording, enabled) ->
-                    val manager = getSystemService(android.app.NotificationManager::class.java)
-                    runCatching {
-                        manager?.notify(GuardNotifications.MONITORING_ID, GuardNotifications.monitoring(this@HelmetGuardService, connection, recording, enabled))
-                    }
+            combine(
+                graph.ble.state,
+                graph.recorder.state,
+                graph.preferences.monitoringEnabled,
+                graph.preferences.testModeEnabled
+            ) { connection, recording, enabled, testMode ->
+                 GuardNotifications.monitoring(
+                    this@HelmetGuardService,
+                    connection,
+                    recording.isRecording,
+                    enabled,
+                    testMode,
+                    recording.sampleCount
+                )
+            }.collect { notification ->
+                val manager = getSystemService(android.app.NotificationManager::class.java)
+                runCatching {
+                    manager?.notify(GuardNotifications.MONITORING_ID, notification)
                 }
+            }
         }
         scope.launch {
             graph.ble.state
@@ -136,21 +165,40 @@ class HelmetGuardService : Service() {
                 graph.preferences.setMonitoringEnabled(true)
                 graph.preferences.boundAddress.first()?.let { graph.ble.reconnect(it) }
             }
-            ACTION_CONNECT_ONLY, ACTION_RESTORE -> scope.launch {
+            ACTION_CONNECT_ONLY, ACTION_RESTORE, ACTION_SYNC_TEST_MODE -> scope.launch {
                 val enabled = graph.preferences.monitoringEnabled.first()
-                graph.diagnostics.log("guard", "guard", "service", if (enabled) "MONITORING" else "CONNECTION_ONLY")
+                val testMode = graph.preferences.testModeEnabled.first()
+                graph.diagnostics.log("guard", "guard", "service", when {
+                    testMode -> "TEST_MODE"
+                    enabled -> "MONITORING"
+                    else -> "CONNECTION_ONLY"
+                })
                 if (intent == null) graph.preferences.boundAddress.first()?.let { graph.ble.reconnect(it) }
             }
+            ACTION_DISABLE_TEST_MODE -> scope.launch {
+                graph.preferences.setTestModeEnabled(false)
+                graph.runtime.postMessage("已手动关闭测试采集模式")
+                val monitoring = graph.preferences.monitoringEnabled.first()
+                val connected = graph.ble.state.value.isReady
+                val recording = graph.recorder.state.value.isRecording
+                if (!monitoring && !connected && !recording) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
             ACTION_STOP -> scope.launch {
+                val testMode = graph.preferences.testModeEnabled.first()
                 graph.detector.reset()
-                graph.runtime.updateDetector(com.helmet.guard.domain.DetectorSnapshot(label = "守护未开启"))
+                graph.runtime.updateDetector(com.helmet.guard.domain.DetectorSnapshot(label = if (testMode) "测试采集模式" else "守护未开启"))
                 graph.diagnostics.log("guard", "guard", "monitoring", "STOPPED")
                 graph.preferences.setMonitoringEnabled(false)
                 simulationJob?.cancel()
-                graph.recorder.stop()
-                graph.ble.disconnect()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                if (!testMode) {
+                    graph.recorder.stop()
+                    graph.ble.disconnect()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
             ACTION_SAFE -> graph.incidents.cancel(intent?.getLongExtra(EXTRA_EVENT_ID, -1))
             ACTION_SEND_NOW -> graph.incidents.sendNow(intent?.getLongExtra(EXTRA_EVENT_ID, -1))
@@ -171,7 +219,8 @@ class HelmetGuardService : Service() {
 
     private suspend fun processSample(sample: TelemetrySample, simulation: Boolean) {
         val engine = if (simulation) simulationDetector else graph.detector
-        val enabled = simulation || graph.preferences.monitoringEnabled.first()
+        val testMode = !simulation && graph.preferences.testModeEnabled.first()
+        val enabled = simulation || testMode || graph.preferences.monitoringEnabled.first()
         val result = if (enabled) engine.process(sample, simulation) else {
             engine.reset()
             com.helmet.guard.domain.DetectorResult(com.helmet.guard.domain.DetectorSnapshot(label = "守护未开启"))
@@ -180,18 +229,29 @@ class HelmetGuardService : Service() {
             lastDiagnosticElapsed = sample.receivedElapsedMs
             lastDetectorLabel = result.snapshot.label
             graph.diagnostics.log("guard", "detector", "sample", result.snapshot.stage.name, metrics = mapOf(
-                "monitoring" to enabled, "simulation" to simulation, "imuHealthy" to sample.imuHealthy,
+                "monitoring" to enabled, "testMode" to testMode, "simulation" to simulation, "imuHealthy" to sample.imuHealthy,
                 "calibrated" to sample.calibrated, "accelerationG" to sample.accelerationG,
                 "angularSpeedDps" to sample.angularSpeedDps, "confidence" to result.snapshot.confidence,
                 "rejection" to result.snapshot.lastRejection?.name))
         }
         graph.runtime.update(sample, result.snapshot)
-        result.incident?.let {
-            engine.markCountdownActive()
-            graph.incidents.trigger(it.copy(isSimulation = simulation))
+        var alarmCode: String? = null
+        result.incident?.let { candidate ->
+            if (testMode) {
+                alarmCode = "PHONE_ALGORITHM"
+                engine.reset()
+                val count = graph.preferences.incrementFalseAlarmCount()
+                val mode = graph.preferences.sensitivityMode.first()
+                graph.thresholdSync.reportFalseAlarm(mode, count, candidate.features.peakAccelerationG)
+                graph.runtime.postMessage("测试采集模式：已记录一次手机算法报警触发（%.2fg），未发短信".format(candidate.features.peakAccelerationG))
+            } else {
+                alarmCode = if (simulation) "SIMULATION" else "PHONE_ALGORITHM"
+                engine.markCountdownActive()
+                graph.incidents.trigger(candidate.copy(isSimulation = simulation))
+            }
         }
         try {
-            graph.recorder.record(sample, result.snapshot, simulation)
+            graph.recorder.record(sample, result.snapshot, simulation, alarmCode)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -246,6 +306,8 @@ class HelmetGuardService : Service() {
         const val ACTION_MANUAL_SOS = "com.helmet.guard.action.MANUAL_SOS"
         const val ACTION_LOCATION_MODE = "com.helmet.guard.action.LOCATION_MODE"
         const val ACTION_RUN_SIMULATION = "com.helmet.guard.action.RUN_SIMULATION"
+        const val ACTION_SYNC_TEST_MODE = "com.helmet.guard.action.SYNC_TEST_MODE"
+        const val ACTION_DISABLE_TEST_MODE = "com.helmet.guard.action.DISABLE_TEST_MODE"
         const val EXTRA_EVENT_ID = "event_id"
         const val EXTRA_SIMULATION = "simulation"
         const val EXTRA_SCENARIO = "scenario"

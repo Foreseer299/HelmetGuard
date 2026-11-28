@@ -57,7 +57,7 @@ class AdvancedAccidentDetector(
     @Synchronized
     fun process(sample: TelemetrySample, isSimulation: Boolean = false): DetectorResult {
         val now = sample.receivedElapsedMs
-        if (lastElapsedMs > 0 && (now <= lastElapsedMs || now - lastElapsedMs > config.maximumSampleGapMs)) {
+        if (lastElapsedMs > 0 && (now < lastElapsedMs || now - lastElapsedMs > config.maximumSampleGapMs)) {
             reset(RejectionReason.STALE_DATA)
         }
         lastElapsedMs = now

@@ -29,7 +29,8 @@ data class TelemetrySessionEntity(
     val recordDetectorFeatures: Boolean,
     val sampleCount: Int,
     val deviceName: String,
-    val isSimulation: Boolean
+    val isSimulation: Boolean,
+    val eventSummary: String = ""
 )
 
 @Entity(
@@ -53,7 +54,14 @@ data class TelemetrySampleEntity(
     val roll: Float?, val pitch: Float?, val yaw: Float?,
     val batteryPercent: Int?, val batteryValid: Boolean?, val imuHealthy: Boolean?, val calibrated: Boolean?,
     val detectorStage: String?, val detectorConfidence: Float?,
-    val impactPeakG: Float?, val orientationChangeDeg: Float?, val rejection: String?
+    val impactPeakG: Float?, val orientationChangeDeg: Float?, val rejection: String?,
+    val linearAccG: Float? = null,
+    val jerkGps: Float? = null,
+    val preImpactMotion: Float? = null,
+    val postImpactGyroRms: Float? = null,
+    val alarmTriggered: String? = null,
+    val eventTag: String? = null,
+    val eventMarkerId: Int? = null
 )
 
 @Entity(tableName = "accidents", indices = [Index("detectedAtMs"), Index(value = ["hardwareDeviceId", "hardwareEventId"], unique = true)])

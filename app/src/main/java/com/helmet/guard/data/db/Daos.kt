@@ -44,6 +44,21 @@ interface TelemetryDao {
     @Query("SELECT * FROM telemetry_samples WHERE sessionId = :sessionId ORDER BY receivedAtMs ASC")
     suspend fun samples(sessionId: Long): List<TelemetrySampleEntity>
 
+    @Query("SELECT * FROM telemetry_samples WHERE sessionId = :sessionId AND receivedAtMs BETWEEN :fromMs AND :toMs ORDER BY receivedAtMs ASC")
+    suspend fun samplesInWindow(sessionId: Long, fromMs: Long, toMs: Long): List<TelemetrySampleEntity>
+
+    @Query("UPDATE telemetry_samples SET eventTag = :tag, eventMarkerId = :markerId WHERE sessionId = :sessionId AND receivedAtMs BETWEEN :fromMs AND :toMs")
+    suspend fun applyEventTag(sessionId: Long, fromMs: Long, toMs: Long, tag: String, markerId: Int): Int
+
+    @Query("UPDATE telemetry_samples SET eventTag = NULL, eventMarkerId = NULL WHERE sessionId = :sessionId AND eventMarkerId = :markerId")
+    suspend fun clearEventMarker(sessionId: Long, markerId: Int)
+
+    @Query("UPDATE telemetry_sessions SET eventSummary = :summary WHERE id = :id")
+    suspend fun updateEventSummary(id: Long, summary: String)
+
+    @Query("UPDATE telemetry_samples SET alarmTriggered = :alarmCode WHERE id = (SELECT id FROM telemetry_samples WHERE sessionId = :sessionId ORDER BY id DESC LIMIT 1)")
+    suspend fun markLatestSampleAlarm(sessionId: Long, alarmCode: String)
+
     @Query("UPDATE telemetry_sessions SET endedAtMs = :endedAtMs WHERE endedAtMs IS NULL")
     suspend fun closeAbandonedSessions(endedAtMs: Long)
 

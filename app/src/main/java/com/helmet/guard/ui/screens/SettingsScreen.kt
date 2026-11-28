@@ -84,13 +84,18 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import com.helmet.guard.core.detector.ThresholdSyncPayload
+import com.helmet.guard.core.detector.toDetectorConfig
+import com.helmet.guard.domain.SensitivityMode
+import com.helmet.guard.service.HelmetGuardService
 
 @Composable
 fun SettingsScreen(
     graph: AppGraph,
     requestPermissions: (afterResult: () -> Unit) -> Unit,
     openContacts: () -> Unit,
-    openAnnouncements: () -> Unit
+    openAnnouncements: () -> Unit,
+    runServiceAction: (String, Intent.() -> Unit) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -102,6 +107,10 @@ fun SettingsScreen(
     val riderName by graph.preferences.riderName.collectAsState(initial = "骑手")
     val riderPhone by graph.preferences.riderPhone.collectAsState(initial = "")
     val announcementsEnabled by graph.preferences.announcementsEnabled.collectAsState(initial = false)
+    val testMode by graph.preferences.testModeEnabled.collectAsState(initial = false)
+    val sensitivityMode by graph.preferences.sensitivityMode.collectAsState(initial = SensitivityMode.BALANCED)
+    val recentFalseAlarms by graph.preferences.recentFalseAlarmCount.collectAsState(initial = 0)
+    val syncState by graph.thresholdSync.state.collectAsState()
     val oemConfirmed by graph.preferences.oemSetupConfirmed.collectAsState(initial = false)
     val systemRevision = rememberSystemSettingsRevision()
     var permissionRevision by remember { mutableStateOf(0) }
@@ -262,6 +271,15 @@ fun SettingsScreen(
                             valueText = "${riderName.ifBlank { "骑手" }} · ${countdown}秒",
                             onClick = { page = "rescue" }
                         )
+                        RefinedDivider(indented = true)
+                        RefinedRow(
+                            title = "检测灵敏度与测试模式",
+                            detail = if (testMode) "当前处于测试采集模式（不报警不发短信）" else "宽松 / 中等 / 严格阈值切换与测试静音开关",
+                            icon = GuardIcons.Radar,
+                            iconTint = if (testMode) GuardCyan else GuardPurple,
+                            valueText = if (testMode) "测试模式" else sensitivityMode.displayName,
+                            onClick = { page = "sensitivity" }
+                        )
                     }
                 }
 
@@ -320,15 +338,123 @@ fun SettingsScreen(
                         title = when (page) {
                             "sms" -> "短信发送与无障碍"
                             "rescue" -> "求救资料与倒计时"
+                            "sensitivity" -> "检测灵敏度与测试模式"
                             else -> "使用前检查 · 权限与后台"
                         },
                         subtitle = when (page) {
                             "sms" -> "选定求救 SIM 卡，并验证亮屏与锁屏自动发送"
                             "rescue" -> "完善短信署名信息与误报取消缓冲时间"
+                            "sensitivity" -> "根据骑行习惯调节触发阈值，或开启纯数据采集模式"
                             else -> "返回本页后会自动刷新系统授权状态"
                         },
                         onBack = ::returnToSettings
                     )
+                }
+
+                if (page == "sensitivity") {
+                    item {
+                        RefinedSection("人工路测采集模式", "开启后常驻通知栏提示，绝不自动关闭，只能手动开关")
+                    }
+                    item {
+                        RefinedGroup(verticalSpacing = 10.dp) {
+                            RefinedRow(
+                                title = "开启测试采集模式",
+                                detail = "开启期间彻底屏蔽报警弹窗、倒计时与求救短信，仅计算检测特征并录制传感器数据",
+                                icon = GuardIcons.Waveform,
+                                iconTint = GuardCyan,
+                                trailing = {
+                                    Switch(
+                                        checked = testMode,
+                                        onCheckedChange = { enabled ->
+                                            scope.launch {
+                                                graph.preferences.setTestModeEnabled(enabled)
+                                                if (enabled) {
+                                                    requestPermissions {
+                                                        runServiceAction(HelmetGuardService.ACTION_SYNC_TEST_MODE) {}
+                                                    }
+                                                } else {
+                                                    runServiceAction(HelmetGuardService.ACTION_DISABLE_TEST_MODE) {}
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            )
+                            if (testMode) {
+                                Surface(
+                                    color = GuardCyan.copy(alpha = 0.10f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        "测试采集模式运行中：通知栏已常驻显示提醒。头盔硬件报警包与手机算法触发均会被静默拦截并记入 CSV 的 alarmTriggered 列，绝不消耗短信费用。",
+                                        modifier = Modifier.padding(12.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = GuardCyan
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        RefinedSection("报警触发灵敏度档位", "适应不同骑手路况与驾驶习惯")
+                    }
+                    item {
+                        RefinedGroup(verticalSpacing = 8.dp) {
+                            SensitivityMode.entries.forEachIndexed { index, mode ->
+                                if (index > 0) RefinedDivider()
+                                val cfg = mode.toDetectorConfig()
+                                val selected = sensitivityMode == mode
+                                RefinedRow(
+                                    title = mode.displayName,
+                                    detail = "${mode.shortDesc}\n冲击 ≥ %.1fg · 强冲击 ≥ %.1fg · 旋转 ≥ %.0f°/s · 触发分 %.2f".format(
+                                        cfg.impactThresholdG,
+                                        cfg.hardImpactThresholdG,
+                                        cfg.rotationThresholdDps,
+                                        cfg.triggerScore
+                                    ),
+                                    onClick = {
+                                        scope.launch {
+                                            graph.preferences.setSensitivityMode(mode)
+                                            graph.thresholdSync.syncProfile(ThresholdSyncPayload(mode, cfg, 0))
+                                        }
+                                    },
+                                    trailing = {
+                                        RadioButton(
+                                            selected = selected,
+                                            onClick = {
+                                                scope.launch {
+                                                    graph.preferences.setSensitivityMode(mode)
+                                                    graph.thresholdSync.syncProfile(ThresholdSyncPayload(mode, cfg, 0))
+                                                }
+                                            }
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    item { RefinedSection("自适应校准与云端/硬件同步接口") }
+                    item {
+                        RefinedGroup(verticalSpacing = 8.dp) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("同步网关状态", style = MaterialTheme.typography.titleMedium)
+                                StatusPill("接口已预留", GuardBlue)
+                            }
+                            Text(syncState.label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                "近期累计误触发反馈：$recentFalseAlarms 次（连续 ≥ 3 次误触发时系统会自动推荐下调一档灵敏度；后端上线后可通过 ThresholdSyncGateway 同步个体骑行画像与硬件阈值）。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 }
 
                 if (page == "permissions") {

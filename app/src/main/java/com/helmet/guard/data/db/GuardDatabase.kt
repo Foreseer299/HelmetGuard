@@ -16,7 +16,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SmsPartEntity::class,
         SystemLogEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class GuardDatabase : RoomDatabase() {
@@ -34,8 +34,21 @@ abstract class GuardDatabase : RoomDatabase() {
                 context.applicationContext,
                 GuardDatabase::class.java,
                 "helmet_guard_v2.db"
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build().also { instance = it }
+        }
+
+        internal val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE telemetry_sessions ADD COLUMN eventSummary TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE telemetry_samples ADD COLUMN linearAccG REAL")
+                db.execSQL("ALTER TABLE telemetry_samples ADD COLUMN jerkGps REAL")
+                db.execSQL("ALTER TABLE telemetry_samples ADD COLUMN preImpactMotion REAL")
+                db.execSQL("ALTER TABLE telemetry_samples ADD COLUMN postImpactGyroRms REAL")
+                db.execSQL("ALTER TABLE telemetry_samples ADD COLUMN alarmTriggered TEXT")
+                db.execSQL("ALTER TABLE telemetry_samples ADD COLUMN eventTag TEXT")
+                db.execSQL("ALTER TABLE telemetry_samples ADD COLUMN eventMarkerId INTEGER")
+            }
         }
 
         internal val MIGRATION_2_3 = object : Migration(2, 3) {

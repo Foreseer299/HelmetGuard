@@ -46,21 +46,38 @@ object GuardNotifications {
         manager.createNotificationChannels(listOf(monitoring, emergency))
     }
 
-    fun monitoring(context: Context, connection: ConnectionState, recording: Boolean, monitoringEnabled: Boolean = true): Notification {
+    fun monitoring(
+        context: Context,
+        connection: ConnectionState,
+        recording: Boolean,
+        monitoringEnabled: Boolean = true,
+        testModeEnabled: Boolean = false,
+        sampleCount: Int = 0
+    ): Notification {
+        val title = when {
+            testModeEnabled -> "【测试采集模式】已屏蔽报警与求救短信"
+            monitoringEnabled -> "HelmetGuard 正在守护"
+            else -> "HelmetGuard 设备连接 · 守护未开启"
+        }
         val text = buildString {
             append(connection.message)
-            if (recording) append(" · 正在记录实验数据")
+            if (recording) append(" · 正在采集数据（$sampleCount 帧）")
+            if (testModeEnabled) append(" · 仅手动关闭")
         }
-        return NotificationCompat.Builder(context, CHANNEL_MONITORING)
+        val builder = NotificationCompat.Builder(context, CHANNEL_MONITORING)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(if (monitoringEnabled) "HelmetGuard 正在守护" else "HelmetGuard 设备连接 · 守护未开启")
+            .setContentTitle(title)
             .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(openApp(context))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .build()
+        if (testModeEnabled) {
+            builder.addAction(0, "关闭测试模式", action(context, HelmetGuardService.ACTION_DISABLE_TEST_MODE, null))
+        }
+        return builder.build()
     }
 
     fun emergency(context: Context, state: EmergencyUiState): Notification {

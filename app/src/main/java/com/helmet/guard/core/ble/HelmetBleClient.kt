@@ -655,11 +655,13 @@ class HelmetBleClient(private val context: Context) {
             return
         }
         val decoder = if (characteristic.uuid == HelmetProtocol.TELEMETRY_UUID) telemetryDecoder else eventDecoder
-        decoder.append(bytes).forEach { frame ->
-            if (frame.version != HelmetProtocol.VERSION) return@forEach
+        var monotonicElapsed = SystemClock.elapsedRealtime()
+        val baseWallMs = System.currentTimeMillis()
+        decoder.append(bytes).forEachIndexed { index, frame ->
+            if (frame.version != HelmetProtocol.VERSION) return@forEachIndexed
             _packetLoss.value = sequenceTracker.accept(frame.sequence)
             when (frame.type) {
-                HelmetProtocol.TYPE_TELEMETRY -> HelmetFrameCodec.telemetry(frame, SystemClock.elapsedRealtime(), System.currentTimeMillis())?.let {
+                HelmetProtocol.TYPE_TELEMETRY -> HelmetFrameCodec.telemetry(frame, monotonicElapsed + index, baseWallMs + index)?.let {
                     _state.value = _state.value.copy(
                         phase = if (completedSubscriptions >= expectedSubscriptions && expectedSubscriptions > 0) ConnectionPhase.READY else _state.value.phase,
                         device = _state.value.device?.copy(batteryPercent = if (it.batteryValid) it.batteryPercent else null, lastSeenMs = it.receivedAtMs),

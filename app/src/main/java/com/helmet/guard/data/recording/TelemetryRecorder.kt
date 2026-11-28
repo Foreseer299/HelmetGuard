@@ -3,22 +3,23 @@ package com.helmet.guard.data.recording
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
+import com.helmet.guard.appGraph
 import com.helmet.guard.data.db.TelemetryDao
 import com.helmet.guard.data.db.TelemetrySampleEntity
 import com.helmet.guard.data.db.TelemetrySessionEntity
 import com.helmet.guard.domain.DetectorSnapshot
+import com.helmet.guard.domain.EventMarkerSummary
 import com.helmet.guard.domain.RecordingChannels
 import com.helmet.guard.domain.RecordingLabel
 import com.helmet.guard.domain.RecordingSession
 import com.helmet.guard.domain.RecordingState
 import com.helmet.guard.domain.TelemetrySample
 import kotlinx.coroutines.CoroutineExceptionHandler
-import com.helmet.guard.appGraph
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -27,10 +28,11 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
 
 class TelemetryRecorder(
     private val context: Context,
@@ -43,6 +45,9 @@ class TelemetryRecorder(
     @Volatile private var recordingSimulation = false
     val isSimulationRecording: Boolean get() = _state.value.isRecording && recordingSimulation
     private val pending = mutableListOf<TelemetrySampleEntity>()
+    private var previousSample: TelemetrySample? = null
+    private var nextMarkerId = 1
+    private var forwardMarkerJob: Job? = null
     private val _state = MutableStateFlow(RecordingState())
     val state: StateFlow<RecordingState> = _state.asStateFlow()
     private val recoveryJob = scope.launch { dao.closeAbandonedSessions(System.currentTimeMillis()) }
@@ -85,10 +90,13 @@ class TelemetryRecorder(
                     recordDetectorFeatures = channels.detectorFeatures,
                     sampleCount = 0,
                     deviceName = deviceName,
-                    isSimulation = isSimulation
+                    isSimulation = isSimulation,
+                    eventSummary = ""
                 )
             )
             recordingSimulation = isSimulation
+            previousSample = null
+            nextMarkerId = 1
             _state.value = RecordingState(id, now, 0, channels, label)
             id
         }
@@ -97,18 +105,34 @@ class TelemetryRecorder(
     suspend fun stop() = mutex.withLock { stopLocked() }
 
     private suspend fun stopLocked() {
+        forwardMarkerJob?.cancel()
+        forwardMarkerJob = null
         val current = _state.value
         val id = current.activeSessionId ?: return
         flushLocked()
+        val summary = buildEventSummary(current.markers, current.suppressedAlerts)
+        dao.updateEventSummary(id, summary)
         dao.finishSession(id, System.currentTimeMillis(), _state.value.sampleCount)
+        previousSample = null
         _state.value = RecordingState(channels = current.channels, label = current.label)
     }
 
-    suspend fun record(sample: TelemetrySample, detector: DetectorSnapshot, isSimulation: Boolean = false) {
+    suspend fun record(
+        sample: TelemetrySample,
+        detector: DetectorSnapshot,
+        isSimulation: Boolean = false,
+        alarmTriggered: String? = null
+    ) {
         if (recordingSimulation != isSimulation) return
         val current = _state.value
         val sessionId = current.activeSessionId ?: return
         val c = current.channels
+
+        val prev = previousSample
+        val dtSec = if (prev != null) ((sample.receivedElapsedMs - prev.receivedElapsedMs).coerceIn(10L, 1_000L)) / 1_000f else null
+        val linearAcc = abs(sample.accelerationG - 1.0f)
+        val jerk = if (prev != null && dtSec != null) abs(sample.accelerationG - prev.accelerationG) / dtSec else 0f
+
         val row = TelemetrySampleEntity(
             sessionId = sessionId,
             receivedAtMs = sample.receivedAtMs,
@@ -133,15 +157,144 @@ class TelemetryRecorder(
             detectorConfidence = detector.confidence.takeIf { c.detectorFeatures },
             impactPeakG = detector.features.peakAccelerationG.takeIf { c.detectorFeatures },
             orientationChangeDeg = detector.features.orientationChangeDeg.takeIf { c.detectorFeatures },
-            rejection = detector.lastRejection?.name.takeIf { c.detectorFeatures }
+            rejection = detector.lastRejection?.name.takeIf { c.detectorFeatures },
+            linearAccG = linearAcc.takeIf { c.acceleration },
+            jerkGps = jerk.takeIf { c.acceleration },
+            preImpactMotion = detector.features.preImpactMotionScore.takeIf { c.detectorFeatures },
+            postImpactGyroRms = detector.features.postImpactGyroRms.takeIf { c.detectorFeatures },
+            alarmTriggered = alarmTriggered
         )
         mutex.withLock {
             val latest = _state.value
             if (latest.activeSessionId != sessionId || recordingSimulation != isSimulation) return@withLock
+            previousSample = sample
             pending += row
-            _state.value = latest.copy(sampleCount = latest.sampleCount + 1)
+            val extraSuppressed = if (alarmTriggered != null) 1 else 0
+            _state.value = latest.copy(
+                sampleCount = latest.sampleCount + 1,
+                suppressedAlerts = latest.suppressedAlerts + extraSuppressed
+            )
             if (pending.size >= 100) flushLocked()
         }
+    }
+
+    suspend fun recordSuppressedHardwareAlert(code: String = "HELMET_HARDWARE") = mutex.withLock {
+        val current = _state.value
+        val sessionId = current.activeSessionId ?: return@withLock
+        if (pending.isNotEmpty()) {
+            val idx = pending.lastIndex
+            val prevCode = pending[idx].alarmTriggered
+            val merged = when {
+                prevCode.isNullOrBlank() -> code
+                prevCode == code -> code
+                else -> "PHONE_AND_HARDWARE"
+            }
+            pending[idx] = pending[idx].copy(alarmTriggered = merged)
+        } else {
+            dao.markLatestSampleAlarm(sessionId, code)
+        }
+        val nextSuppressed = current.suppressedAlerts + 1
+        dao.updateEventSummary(sessionId, buildEventSummary(current.markers, nextSuppressed))
+        _state.value = current.copy(suppressedAlerts = nextSuppressed)
+    }
+
+    /**
+     * Marks a road event (e.g. "过坎", "减速带", "急刹车") during continuous recording and
+     * automatically aligns it onto the nearest large IMU wave peak (retrospective 25s or forward 10s).
+     */
+    suspend fun markRoadEvent(tag: String, nowMs: Long = System.currentTimeMillis()): String = mutex.withLock {
+        val cleaned = tag.trim()
+        val current = _state.value
+        val sessionId = current.activeSessionId ?: return@withLock "请先开始记录后再打标签"
+        flushLocked()
+        val markerId = nextMarkerId++
+        val recentRows = dao.samplesInWindow(sessionId, nowMs - EventWaveAligner.LOOKBACK_WINDOW_MS, nowMs)
+        val wavePoints = recentRows.map {
+            WavePoint(
+                timestampMs = it.receivedAtMs,
+                accelerationG = it.accelerationG ?: 1f,
+                angularSpeedDps = it.angularSpeedDps ?: 0f
+            )
+        }
+        return@withLock when (val aligned = EventWaveAligner.alignOnTap(wavePoints, nowMs)) {
+            is WaveAlignmentResult.Aligned -> {
+                val count = dao.applyEventTag(sessionId, aligned.fromMs, aligned.toMs, cleaned, markerId)
+                val marker = EventMarkerSummary(
+                    markerId = markerId,
+                    tag = cleaned,
+                    tappedAtMs = nowMs,
+                    peakAtMs = aligned.peakMs,
+                    peakAccG = aligned.peakAccG,
+                    frameCount = count
+                )
+                val updatedMarkers = (listOf(marker) + current.markers).take(30)
+                dao.updateEventSummary(sessionId, buildEventSummary(updatedMarkers, current.suppressedAlerts))
+                _state.value = _state.value.copy(markers = updatedMarkers, pendingForwardTag = null)
+                val agoSec = ((nowMs - aligned.peakMs).coerceAtLeast(0L)) / 1_000f
+                "已贴标「$cleaned」：自动锁定 %.1f 秒前波动峰值（%.2fg，%d 帧）".format(agoSec, aligned.peakAccG, count)
+            }
+            is WaveAlignmentResult.AwaitForwardWave -> {
+                val placeholder = EventMarkerSummary(
+                    markerId = markerId,
+                    tag = cleaned,
+                    tappedAtMs = nowMs,
+                    peakAtMs = nowMs,
+                    peakAccG = 1f,
+                    frameCount = 0,
+                    pendingForward = true
+                )
+                _state.value = _state.value.copy(
+                    markers = (listOf(placeholder) + current.markers).take(30),
+                    pendingForwardTag = cleaned
+                )
+                forwardMarkerJob?.cancel()
+                forwardMarkerJob = scope.launch {
+                    delay(8_000L)
+                    finalizeForwardEvent(sessionId, markerId, cleaned, nowMs)
+                }
+                "已预标「$cleaned」：正在捕获未来 8 秒内的过坎/颠簸波动并自动对齐…"
+            }
+        }
+    }
+
+    private suspend fun finalizeForwardEvent(sessionId: Long, markerId: Int, tag: String, tappedAtMs: Long) = mutex.withLock {
+        val current = _state.value
+        if (current.activeSessionId != sessionId) return@withLock
+        if (current.markers.none { it.markerId == markerId }) return@withLock
+        flushLocked()
+        val endMs = System.currentTimeMillis()
+        val rows = dao.samplesInWindow(sessionId, tappedAtMs - 1_000L, endMs)
+        val points = rows.map {
+            WavePoint(it.receivedAtMs, it.accelerationG ?: 1f, it.angularSpeedDps ?: 0f)
+        }
+        val aligned = EventWaveAligner.alignForwardWindow(points, tappedAtMs)
+        val count = dao.applyEventTag(sessionId, aligned.fromMs, aligned.toMs, tag, markerId)
+        val updated = current.markers.map { existing ->
+            if (existing.markerId == markerId) {
+                existing.copy(
+                    peakAtMs = aligned.peakMs,
+                    peakAccG = aligned.peakAccG,
+                    frameCount = count,
+                    pendingForward = false
+                )
+            } else existing
+        }
+        dao.updateEventSummary(sessionId, buildEventSummary(updated, current.suppressedAlerts))
+        _state.value = _state.value.copy(
+            markers = updated,
+            pendingForwardTag = if (_state.value.pendingForwardTag == tag) null else _state.value.pendingForwardTag
+        )
+        context.appGraph.runtime.postMessage("「$tag」波动校准完成（峰值 %.2fg，%d 帧）".format(aligned.peakAccG, count))
+    }
+
+    suspend fun undoMarker(markerId: Int) = mutex.withLock {
+        val current = _state.value
+        val sessionId = current.activeSessionId ?: return@withLock
+        flushLocked()
+        dao.clearEventMarker(sessionId, markerId)
+        val updated = current.markers.filterNot { it.markerId == markerId }
+        dao.updateEventSummary(sessionId, buildEventSummary(updated, current.suppressedAlerts))
+        _state.value = current.copy(markers = updated, pendingForwardTag = null)
     }
 
     suspend fun delete(sessionId: Long) = mutex.withLock {
@@ -161,15 +314,19 @@ class TelemetryRecorder(
         val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
         val file = File(exportDir, "helmetguard-${session.id}-${session.label}.csv")
         file.bufferedWriter().use { writer ->
-            writer.appendLine("receivedAtMs,deviceTimestampMs,sequence,ax,ay,az,totalAccG,gx,gy,gz,totalGyroDps,roll,pitch,yaw,battery,batteryValid,imuHealthy,calibrated,detectorStage,confidence,impactPeakG,orientationChangeDeg,rejection")
+            writer.appendLine("receivedAtMs,deviceTimestampMs,sequence,sessionLabel,eventTag,eventMarkerId,wouldTriggerAlarm,alarmTriggerSource,ax,ay,az,totalAccG,linearAccG,jerkGps,gx,gy,gz,totalGyroDps,roll,pitch,yaw,battery,batteryValid,imuHealthy,calibrated,detectorStage,confidence,impactPeakG,orientationChangeDeg,preImpactMotion,postImpactGyroRms,rejection")
             rows.forEach { r ->
+                val wouldTrigger = !r.alarmTriggered.isNullOrBlank()
                 writer.appendLine(listOf(
                     r.receivedAtMs, r.deviceTimestampMs, r.sequence,
-                    r.ax, r.ay, r.az, r.accelerationG,
+                    session.label, r.eventTag, r.eventMarkerId,
+                    wouldTrigger, r.alarmTriggered,
+                    r.ax, r.ay, r.az, r.accelerationG, r.linearAccG, r.jerkGps,
                     r.gx, r.gy, r.gz, r.angularSpeedDps,
                     r.roll, r.pitch, r.yaw, r.batteryPercent, r.batteryValid,
                     r.imuHealthy, r.calibrated, r.detectorStage, r.detectorConfidence,
-                    r.impactPeakG, r.orientationChangeDeg, r.rejection
+                    r.impactPeakG, r.orientationChangeDeg, r.preImpactMotion, r.postImpactGyroRms,
+                    r.rejection
                 ).joinToString(",") { csv(it) })
             }
         }
@@ -192,6 +349,16 @@ class TelemetryRecorder(
         _state.value.activeSessionId?.let { dao.updateCount(it, _state.value.sampleCount) }
     }
 
+    private fun buildEventSummary(markers: List<EventMarkerSummary>, suppressedAlerts: Int = 0): String {
+        val parts = mutableListOf<String>()
+        if (suppressedAlerts > 0) parts += "触发报警×$suppressedAlerts"
+        val completed = markers.filter { !it.pendingForward || it.frameCount > 0 }.ifEmpty { markers }
+        if (completed.isNotEmpty()) {
+            parts += completed.groupingBy { it.tag }.eachCount().entries.map { "${it.key}×${it.value}" }
+        }
+        return parts.joinToString(" · ")
+    }
+
     private fun csv(value: Any?): String {
         if (value == null) return ""
         val text = value.toString()
@@ -203,6 +370,6 @@ class TelemetryRecorder(
         runCatching { RecordingLabel.valueOf(label) }.getOrDefault(RecordingLabel.OTHER),
         notes,
         RecordingChannels(recordAcceleration, recordGyroscope, recordAttitude, recordDeviceState, recordDetectorFeatures),
-        sampleCount, deviceName, isSimulation
+        sampleCount, deviceName, isSimulation, eventSummary
     )
 }

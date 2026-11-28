@@ -45,6 +45,14 @@ class GuardPreferences(private val context: Context) {
         val announceRiderIncome = booleanPreferencesKey("announce_rider_income")
         val hideVerificationCodes = booleanPreferencesKey("hide_verification_codes")
         val mutedAnnouncementEvents = stringSetPreferencesKey("muted_announcement_events")
+        val testModeEnabled = booleanPreferencesKey("test_collection_mode_enabled")
+        val sensitivityMode = stringPreferencesKey("detector_sensitivity_mode")
+        val recentFalseAlarmCount = intPreferencesKey("recent_false_alarm_count")
+        val customEventTagsRaw = stringPreferencesKey("custom_road_event_tags_v1")
+    }
+
+    companion object {
+        val DEFAULT_EVENT_TAGS = listOf("过坎", "减速带", "急刹车", "坑洼井盖", "急转弯", "摘放头盔")
     }
 
     val autoStartOnConnect: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.autoStartOnConnect] ?: false }
@@ -76,6 +84,18 @@ class GuardPreferences(private val context: Context) {
     val announceRiderIncome: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.announceRiderIncome] ?: true }
     val hideVerificationCodes: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.hideVerificationCodes] ?: true }
     val mutedAnnouncementEvents: Flow<Set<String>> = context.guardDataStore.data.map { it[Keys.mutedAnnouncementEvents] ?: emptySet() }
+    /** Manual-only test collection mode: never auto-resets; suppresses alarms, countdowns, and SMS. */
+    val testModeEnabled: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.testModeEnabled] ?: false }
+    val sensitivityMode: Flow<com.helmet.guard.domain.SensitivityMode> = context.guardDataStore.data.map { prefs ->
+        runCatching { com.helmet.guard.domain.SensitivityMode.valueOf(prefs[Keys.sensitivityMode].orEmpty()) }
+            .getOrDefault(com.helmet.guard.domain.SensitivityMode.BALANCED)
+    }
+    val recentFalseAlarmCount: Flow<Int> = context.guardDataStore.data.map { it[Keys.recentFalseAlarmCount] ?: 0 }
+    val eventTags: Flow<List<String>> = context.guardDataStore.data.map { prefs ->
+        val raw = prefs[Keys.customEventTagsRaw]
+        if (raw == null) DEFAULT_EVENT_TAGS
+        else raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }.distinct().ifEmpty { DEFAULT_EVENT_TAGS }
+    }
 
     suspend fun setAutoStartOnConnect(value: Boolean) = context.guardDataStore.edit { it[Keys.autoStartOnConnect] = value }
     suspend fun setMonitoringEnabled(value: Boolean) = context.guardDataStore.edit { it[Keys.monitoring] = value }
@@ -123,5 +143,28 @@ class GuardPreferences(private val context: Context) {
     suspend fun clearDevice() = context.guardDataStore.edit {
         it.remove(Keys.boundAddress)
         it.remove(Keys.boundName)
+    }
+
+    suspend fun setTestModeEnabled(value: Boolean) = context.guardDataStore.edit { it[Keys.testModeEnabled] = value }
+
+    suspend fun setSensitivityMode(mode: com.helmet.guard.domain.SensitivityMode) = context.guardDataStore.edit {
+        it[Keys.sensitivityMode] = mode.name
+        it[Keys.recentFalseAlarmCount] = 0
+    }
+
+    suspend fun incrementFalseAlarmCount(): Int {
+        var updated = 0
+        context.guardDataStore.edit {
+            updated = (it[Keys.recentFalseAlarmCount] ?: 0) + 1
+            it[Keys.recentFalseAlarmCount] = updated
+        }
+        return updated
+    }
+
+    suspend fun resetFalseAlarmCount() = context.guardDataStore.edit { it[Keys.recentFalseAlarmCount] = 0 }
+
+    suspend fun saveEventTags(tags: List<String>) = context.guardDataStore.edit {
+        val cleaned = tags.map { t -> t.trim().take(12) }.filter { t -> t.isNotEmpty() }.distinct()
+        it[Keys.customEventTagsRaw] = cleaned.ifEmpty { DEFAULT_EVENT_TAGS }.joinToString("\n")
     }
 }
