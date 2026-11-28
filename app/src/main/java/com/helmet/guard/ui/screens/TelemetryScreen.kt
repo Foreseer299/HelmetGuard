@@ -518,21 +518,15 @@ private fun TagAlignmentWindowDialog(
 @Composable
 private fun TelemetryHeader(graph: AppGraph, recordingActive: Boolean, sampleCount: Int, testMode: Boolean) {
     val sample by graph.runtime.telemetry.collectAsState()
-    var active by remember { mutableStateOf(false) }
+    var expiryTick by remember { mutableStateOf(0L) }
     LaunchedEffect(sample?.receivedElapsedMs) {
-        val ts = sample?.receivedElapsedMs
-        if (ts == null) {
-            active = false
-        } else {
-            val remaining = 5_000L - (SystemClock.elapsedRealtime() - ts)
-            if (remaining <= 0L) active = false
-            else {
-                active = true
-                delay(remaining + 100L)
-                active = false
-            }
+        if (sample != null) {
+            delay(5_100L)
+            expiryTick = SystemClock.elapsedRealtime()
         }
     }
+    val now = maxOf(SystemClock.elapsedRealtime(), sample?.receivedElapsedMs ?: 0L, expiryTick)
+    val active = sample?.let { now - it.receivedElapsedMs in 0..5_000 } == true
     RefinedHeader(
         title = "实时数据",
         subtitle = "最近 120 帧滚动波形与碰撞特征分析",
@@ -558,25 +552,27 @@ private fun TelemetryHeader(graph: AppGraph, recordingActive: Boolean, sampleCou
 @Composable
 private fun TelemetryLiveCharts(graph: AppGraph) {
     val sample by graph.runtime.telemetry.collectAsState()
-    var stale by remember { mutableStateOf(true) }
+    var expiryTick by remember { mutableStateOf(0L) }
     var accHistory by remember { mutableStateOf(emptyList<Float>()) }
     var gyroHistory by remember { mutableStateOf(emptyList<Float>()) }
 
+    LaunchedEffect(graph) {
+        graph.runtime.telemetry.collect { incoming ->
+            if (incoming != null && SystemClock.elapsedRealtime() - incoming.receivedElapsedMs in -500L..5_000L) {
+                accHistory = (accHistory + incoming.accelerationG).takeLast(120)
+                gyroHistory = (gyroHistory + incoming.angularSpeedDps).takeLast(120)
+            }
+        }
+    }
     LaunchedEffect(sample?.receivedElapsedMs) {
-        val current = sample ?: run { stale = true; return@LaunchedEffect }
-        val remaining = 5_000L - (SystemClock.elapsedRealtime() - current.receivedElapsedMs)
-        if (remaining <= 0L) {
-            stale = true
-        } else {
-            stale = false
-            accHistory = (accHistory + current.accelerationG).takeLast(120)
-            gyroHistory = (gyroHistory + current.angularSpeedDps).takeLast(120)
-            delay(remaining + 100L)
-            stale = true
+        if (sample != null) {
+            delay(5_100L)
+            expiryTick = SystemClock.elapsedRealtime()
         }
     }
 
-    val liveSample = if (!stale) sample else null
+    val now = maxOf(SystemClock.elapsedRealtime(), sample?.receivedElapsedMs ?: 0L, expiryTick)
+    val liveSample = sample?.takeIf { now - it.receivedElapsedMs in 0..5_000 }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         InfoCard {
@@ -617,18 +613,15 @@ private fun TelemetryLiveCharts(graph: AppGraph) {
 private fun TelemetryAttitudeAndFeatures(graph: AppGraph) {
     val sample by graph.runtime.telemetry.collectAsState()
     val detector by graph.runtime.detector.collectAsState()
-    var stale by remember { mutableStateOf(true) }
+    var expiryTick by remember { mutableStateOf(0L) }
     LaunchedEffect(sample?.receivedElapsedMs) {
-        val ts = sample?.receivedElapsedMs ?: run { stale = true; return@LaunchedEffect }
-        val remaining = 5_000L - (SystemClock.elapsedRealtime() - ts)
-        if (remaining <= 0L) stale = true
-        else {
-            stale = false
-            delay(remaining + 100L)
-            stale = true
+        if (sample != null) {
+            delay(5_100L)
+            expiryTick = SystemClock.elapsedRealtime()
         }
     }
-    val liveSample = if (!stale) sample else null
+    val now = maxOf(SystemClock.elapsedRealtime(), sample?.receivedElapsedMs ?: 0L, expiryTick)
+    val liveSample = sample?.takeIf { now - it.receivedElapsedMs in 0..5_000 }
 
     InfoCard {
         SectionTitle("姿态倾角与检测特征", detector.label)

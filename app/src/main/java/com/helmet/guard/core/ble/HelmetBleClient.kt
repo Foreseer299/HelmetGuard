@@ -662,12 +662,22 @@ class HelmetBleClient(private val context: Context) {
             _packetLoss.value = sequenceTracker.accept(frame.sequence)
             when (frame.type) {
                 HelmetProtocol.TYPE_TELEMETRY -> HelmetFrameCodec.telemetry(frame, monotonicElapsed + index, baseWallMs + index)?.let {
-                    _state.value = _state.value.copy(
-                        phase = if (completedSubscriptions >= expectedSubscriptions && expectedSubscriptions > 0) ConnectionPhase.READY else _state.value.phase,
-                        device = _state.value.device?.copy(batteryPercent = if (it.batteryValid) it.batteryPercent else null, lastSeenMs = it.receivedAtMs),
-                        lastPacketElapsedMs = it.receivedElapsedMs,
-                        message = "安全监测运行中"
-                    )
+                    val prev = _state.value
+                    val nextPhase = if (completedSubscriptions >= expectedSubscriptions && expectedSubscriptions > 0) ConnectionPhase.READY else prev.phase
+                    val nextBattery = if (it.batteryValid) it.batteryPercent else null
+                    val stateChanged = prev.phase != nextPhase ||
+                        prev.device?.batteryPercent != nextBattery ||
+                        prev.message != "安全监测运行中" ||
+                        prev.lastPacketElapsedMs == 0L ||
+                        it.receivedElapsedMs - prev.lastPacketElapsedMs >= 250L
+                    if (stateChanged) {
+                        _state.value = prev.copy(
+                            phase = nextPhase,
+                            device = prev.device?.copy(batteryPercent = nextBattery, lastSeenMs = it.receivedAtMs),
+                            lastPacketElapsedMs = it.receivedElapsedMs,
+                            message = "安全监测运行中"
+                        )
+                    }
                     _telemetry.tryEmit(it)
                 }
                 HelmetProtocol.TYPE_INCIDENT -> HelmetFrameCodec.incident(frame)?.let { _hardwareIncidents.tryEmit(it.copy(deviceAddress = _state.value.device?.address ?: targetAddress)) }

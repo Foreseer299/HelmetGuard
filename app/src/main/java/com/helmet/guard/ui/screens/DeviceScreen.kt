@@ -149,7 +149,7 @@ fun DeviceScreen(
                         Text(
                             when {
                                 !btEnabled -> "手机蓝牙已关闭，请开启蓝牙后再连接头盔"
-                                connection.isReady -> connection.device?.batteryPercent?.let { "实时数据同步中 · 电量 $it%" }
+                                connection.isReady -> connection.device?.batteryPercent?.let { "实时同步 · 电量 $it%" }
                                     ?: "蓝牙服务已连接 · 电量未上报"
                                 busy || scanning -> connection.message
                                 boundAddress != null -> if (autoStart) "已记住设备 · 连接后自动开启守护" else "已记住设备 · 连接后在首页开启守护"
@@ -401,6 +401,14 @@ fun DeviceScreen(
     }
 }
 
+private data class DeviceHealthUiSnapshot(
+    val isReady: Boolean,
+    val imuHealthy: Boolean,
+    val calibrated: Boolean,
+    val hasLiveStream: Boolean,
+    val loss: Long
+)
+
 @Composable
 private fun DeviceHealthCard(
     graph: AppGraph,
@@ -410,47 +418,61 @@ private fun DeviceHealthCard(
     locationAvailable: Boolean
 ) {
     val telemetry by graph.runtime.telemetry.collectAsState()
-    var checkNow by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    LaunchedEffect(phase, lastPacketElapsedMs, telemetry?.receivedElapsedMs) {
-        checkNow = SystemClock.elapsedRealtime()
+    var expiryTick by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(phase, lastPacketElapsedMs) {
         if (phase == ConnectionPhase.READY && lastPacketElapsedMs > 0) {
-            val remaining = 5_100L - (checkNow - lastPacketElapsedMs)
-            if (remaining > 0) {
-                delay(remaining)
-                checkNow = SystemClock.elapsedRealtime()
-            }
+            delay(5_100L)
+            expiryTick = SystemClock.elapsedRealtime()
         }
     }
-    val currentTelemetry = freshDeviceSample(phase, lastPacketElapsedMs, telemetry, checkNow)
-    val isReady = phase == ConnectionPhase.READY
+    // Always evaluate against a monotonic clock >= incoming packet timestamps so synchronous
+    // recompositions on 25Hz BLE packet arrival never compute a negative age and flicker to null.
+    val snapshot by remember(phase, lastPacketElapsedMs, telemetry, expiryTick, loss) {
+        derivedStateOf {
+            val now = maxOf(
+                SystemClock.elapsedRealtime(),
+                lastPacketElapsedMs,
+                telemetry?.receivedElapsedMs ?: 0L,
+                expiryTick
+            )
+            val live = freshDeviceSample(phase, lastPacketElapsedMs, telemetry, now)
+            DeviceHealthUiSnapshot(
+                isReady = phase == ConnectionPhase.READY,
+                imuHealthy = live?.imuHealthy == true,
+                calibrated = live?.calibrated == true,
+                hasLiveStream = live != null,
+                loss = loss
+            )
+        }
+    }
 
     RefinedGroup(verticalSpacing = 4.dp) {
-        CheckLine("头盔协议连接", isReady, if (isReady) "GATT 服务与数据通知已就绪" else "接入头盔后自动核验")
+        CheckLine("头盔协议连接", snapshot.isReady, if (snapshot.isReady) "GATT 服务与数据通知已就绪" else "接入头盔后自动核验")
         RefinedDivider()
         CheckLine(
             "运动传感器 (IMU)",
-            currentTelemetry?.imuHealthy == true,
+            snapshot.imuHealthy,
             when {
-                currentTelemetry == null -> "等待实时传感数据"
-                currentTelemetry.imuHealthy -> "六轴加速度与陀螺仪工作正常"
+                !snapshot.hasLiveStream -> "等待实时传感数据"
+                snapshot.imuHealthy -> "六轴加速度与陀螺仪工作正常"
                 else -> "传感器状态异常，请检查硬件"
             }
         )
         RefinedDivider()
         CheckLine(
             "零偏校准",
-            currentTelemetry?.calibrated == true,
+            snapshot.calibrated,
             when {
-                currentTelemetry == null -> "连接后读取校准标志"
-                currentTelemetry.calibrated -> "静止基准有效"
+                !snapshot.hasLiveStream -> "连接后读取校准标志"
+                snapshot.calibrated -> "静止基准有效"
                 else -> "请平放头盔执行校准"
             }
         )
         RefinedDivider()
         CheckLine(
             "实时帧流",
-            currentTelemetry != null,
-            if (currentTelemetry != null) "持续接收 · 累计疑似丢帧 $loss" else "当前无实时帧输入"
+            snapshot.hasLiveStream,
+            if (snapshot.hasLiveStream) "持续接收 · 累计疑似丢帧 ${snapshot.loss}" else "当前无实时帧输入"
         )
         RefinedDivider()
         CheckLine("事故定位权限", locationAvailable, if (locationAvailable) "触发求救时可获取手机坐标" else "请授予位置权限并开启系统定位")

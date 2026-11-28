@@ -106,19 +106,26 @@ class HelmetGuardService : Service() {
             }
         }
         scope.launch {
+            val distinctConnection = graph.ble.state
+                .map { it.phase to it.message }
+                .distinctUntilChanged()
+            val distinctRecording = graph.recorder.state
+                // Bucket sampleCount by 25 frames (~1s) so NotificationManager isn't spammed at 25Hz
+                .map { it.isRecording to (it.sampleCount / 25) }
+                .distinctUntilChanged()
             combine(
-                graph.ble.state,
-                graph.recorder.state,
-                graph.preferences.monitoringEnabled,
-                graph.preferences.testModeEnabled
-            ) { connection, recording, enabled, testMode ->
-                 GuardNotifications.monitoring(
+                distinctConnection,
+                distinctRecording,
+                graph.preferences.monitoringEnabled.distinctUntilChanged(),
+                graph.preferences.testModeEnabled.distinctUntilChanged()
+            ) { _, (isRec, _), enabled, testMode ->
+                GuardNotifications.monitoring(
                     this@HelmetGuardService,
-                    connection,
-                    recording.isRecording,
+                    graph.ble.state.value,
+                    isRec,
                     enabled,
                     testMode,
-                    recording.sampleCount
+                    graph.recorder.state.value.sampleCount
                 )
             }.collect { notification ->
                 val manager = getSystemService(android.app.NotificationManager::class.java)

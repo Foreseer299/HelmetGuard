@@ -301,25 +301,17 @@ fun HomeScreen(
 private fun HomeLiveMetrics(graph: AppGraph, bleReady: Boolean) {
     val sample by graph.runtime.telemetry.collectAsState()
     val detector by graph.runtime.detector.collectAsState()
-    var stale by remember { mutableStateOf(false) }
+    var expiryTick by remember { mutableStateOf(0L) }
 
     LaunchedEffect(sample?.receivedElapsedMs) {
-        val ts = sample?.receivedElapsedMs
-        if (ts == null) {
-            stale = true
-        } else {
-            val remaining = 5_000L - (SystemClock.elapsedRealtime() - ts)
-            if (remaining <= 0L) {
-                stale = true
-            } else {
-                stale = false
-                delay(remaining + 100L)
-                stale = true
-            }
+        if (sample != null) {
+            delay(5_100L)
+            expiryTick = SystemClock.elapsedRealtime()
         }
     }
 
-    val liveSample = if (!stale) sample else null
+    val now = maxOf(SystemClock.elapsedRealtime(), sample?.receivedElapsedMs ?: 0L, expiryTick)
+    val liveSample = sample?.takeIf { now - it.receivedElapsedMs in 0..5_000 }
     val batterySample = liveSample?.takeIf { bleReady && it.batteryValid }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
