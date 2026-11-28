@@ -77,4 +77,48 @@ class EventWaveAlignerAndSensitivityTest {
         assertTrue(strict.triggerScore < balanced.triggerScore)
         assertTrue(balanced.triggerScore < relaxed.triggerScore)
     }
+
+    @Test fun `disabling lookback ignores past spikes and uses custom forward window`() {
+        val tap = 300_000L
+        val recentWithHugeBump = listOf(
+            WavePoint(tap - 2_000L, 4.5f, 300f),
+            WavePoint(tap - 1_000L, 1.0f, 5f)
+        )
+        val result = EventWaveAligner.alignOnTap(
+            recentPoints = recentWithHugeBump,
+            tapTimeMs = tap,
+            lookbackEnabled = false,
+            lookbackWindowMs = 25_000L,
+            forwardWindowMs = 18_000L
+        )
+        assertTrue(result is WaveAlignmentResult.AwaitForwardWave)
+        assertEquals(tap + 18_000L, (result as WaveAlignmentResult.AwaitForwardWave).deadlineMs)
+    }
+
+    @Test fun `low battery alert fires at 10 percent without spamming and resets on recharge`() {
+        val store = RuntimeStore()
+        val base = TelemetrySample.STATIC
+        // 11% -> no alert
+        assertEquals(false, store.evaluateBattery(base.copy(batteryPercent = 11), "HelmetGuard-S3"))
+        org.junit.Assert.assertNull(store.lowBatteryAlert.value)
+        // 10% -> fires once
+        assertTrue(store.evaluateBattery(base.copy(batteryPercent = 10), "HelmetGuard-S3"))
+        assertEquals(10, store.lowBatteryAlert.value?.percent)
+        store.dismissLowBatteryAlert()
+        // 9% -> does not spam again
+        assertEquals(false, store.evaluateBattery(base.copy(batteryPercent = 9), "HelmetGuard-S3"))
+        // 5% -> critical threshold fires one more reminder
+        assertTrue(store.evaluateBattery(base.copy(batteryPercent = 5), "HelmetGuard-S3"))
+        store.dismissLowBatteryAlert()
+        // Recharged to 18% -> resets hysteresis so next drop to 9% warns again
+        assertEquals(false, store.evaluateBattery(base.copy(batteryPercent = 18), "HelmetGuard-S3"))
+        assertTrue(store.evaluateBattery(base.copy(batteryPercent = 9), "HelmetGuard-S3"))
+    }
+
+    @Test fun `remote version comparison handles semver and versionCode accurately`() {
+        assertTrue(com.helmet.guard.core.update.AppUpdateManager.isRemoteNewer("2.6.1", 66, "2.6.0", 65))
+        assertTrue(com.helmet.guard.core.update.AppUpdateManager.isRemoteNewer("v2.7.0", null, "2.6.0", 65))
+        assertEquals(false, com.helmet.guard.core.update.AppUpdateManager.isRemoteNewer("2.6.0", 65, "2.6.0", 65))
+        assertEquals(false, com.helmet.guard.core.update.AppUpdateManager.isRemoteNewer("2.5.0", null, "2.6.0", 65))
+    }
 }

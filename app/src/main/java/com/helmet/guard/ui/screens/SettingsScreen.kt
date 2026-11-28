@@ -111,6 +111,9 @@ fun SettingsScreen(
     val sensitivityMode by graph.preferences.sensitivityMode.collectAsState(initial = SensitivityMode.BALANCED)
     val recentFalseAlarms by graph.preferences.recentFalseAlarmCount.collectAsState(initial = 0)
     val syncState by graph.thresholdSync.state.collectAsState()
+    val autoCheckUpdate by graph.preferences.autoCheckUpdate.collectAsState(initial = true)
+    val customUpdateUrl by graph.preferences.customUpdateFeedUrl.collectAsState(initial = "")
+    val updateUiState by graph.updater.state.collectAsState()
     val oemConfirmed by graph.preferences.oemSetupConfirmed.collectAsState(initial = false)
     val systemRevision = rememberSystemSettingsRevision()
     var permissionRevision by remember { mutableStateOf(0) }
@@ -314,6 +317,15 @@ fun SettingsScreen(
                 item {
                     RefinedGroup(verticalSpacing = 10.dp) {
                         RefinedRow(
+                            title = "版本与自动更新",
+                            detail = "当前 v${BuildConfig.VERSION_NAME} · 支持自有域名与 GitHub 自动检测更新",
+                            icon = GuardIcons.ShieldCheck,
+                            iconTint = GuardGreen,
+                            valueText = if (updateUiState is com.helmet.guard.core.update.UpdateUiState.Checking) "检查中…" else "检查更新",
+                            onClick = { page = "update" }
+                        )
+                        RefinedDivider(indented = true)
+                        RefinedRow(
                             title = "增量诊断日志",
                             detail = "仅导出上次保存后的运行记录，不含短信正文、号码或音频",
                             icon = GuardIcons.Tune,
@@ -339,16 +351,95 @@ fun SettingsScreen(
                             "sms" -> "短信发送与无障碍"
                             "rescue" -> "求救资料与倒计时"
                             "sensitivity" -> "检测灵敏度与测试模式"
+                            "update" -> "版本与自动更新"
                             else -> "使用前检查 · 权限与后台"
                         },
                         subtitle = when (page) {
                             "sms" -> "选定求救 SIM 卡，并验证亮屏与锁屏自动发送"
                             "rescue" -> "完善短信署名信息与误报取消缓冲时间"
                             "sensitivity" -> "根据骑行习惯调节触发阈值，或开启纯数据采集模式"
+                            "update" -> "打开应用自动检测新版本，一键下载并覆盖安装"
                             else -> "返回本页后会自动刷新系统授权状态"
                         },
                         onBack = ::returnToSettings
                     )
+                }
+
+                if (page == "update") {
+                    item {
+                        var urlDraft by remember(customUpdateUrl) { mutableStateOf(customUpdateUrl) }
+                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                            RefinedGroup(verticalSpacing = 10.dp) {
+                                RefinedRow(
+                                    title = "当前版本 v${BuildConfig.VERSION_NAME}",
+                                    detail = "双通道热更新：优先请求域名节点（helmetguard.seersgarden.top），自动回退 GitHub Releases",
+                                    icon = GuardIcons.ShieldCheck,
+                                    iconTint = GuardGreen
+                                )
+                                Button(
+                                    onClick = {
+                                        graph.updater.checkForUpdates(
+                                            customFeedUrl = customUpdateUrl,
+                                            manual = true,
+                                            onResultMessage = { msg -> graph.runtime.postMessage(msg) }
+                                        )
+                                    },
+                                    enabled = updateUiState !is com.helmet.guard.core.update.UpdateUiState.Checking &&
+                                        updateUiState !is com.helmet.guard.core.update.UpdateUiState.Downloading,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                                ) {
+                                    Text(
+                                        if (updateUiState is com.helmet.guard.core.update.UpdateUiState.Checking) "正在检查新版本…"
+                                        else "立即检查更新",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                RefinedDivider()
+                                RefinedRow(
+                                    title = "启动时自动检查更新",
+                                    detail = "每次打开应用在后台静默检查，发现新版自动弹窗提醒",
+                                    trailing = {
+                                        Switch(
+                                            checked = autoCheckUpdate,
+                                            onCheckedChange = { scope.launch { graph.preferences.setAutoCheckUpdate(it) } }
+                                        )
+                                    }
+                                )
+                            }
+
+                            RefinedSection("自定义服务器 / 域名更新源（可选）")
+                            RefinedGroup(verticalSpacing = 10.dp) {
+                                OutlinedTextField(
+                                    value = urlDraft,
+                                    onValueChange = { urlDraft = it.take(200) },
+                                    label = { Text("自定义 latest.json 地址（留空使用默认双源）") },
+                                    placeholder = { Text(com.helmet.guard.core.update.AppUpdateManager.DEFAULT_DOMAIN_FEED) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch {
+                                                graph.preferences.setCustomUpdateFeedUrl(urlDraft)
+                                                graph.runtime.postMessage("更新源地址已保存")
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("保存地址") }
+                                    if (urlDraft.isNotBlank()) {
+                                        TextButton(onClick = {
+                                            urlDraft = ""
+                                            scope.launch { graph.preferences.setCustomUpdateFeedUrl("") }
+                                        }) { Text("恢复默认") }
+                                    }
+                                }
+                                RefinedNote("默认同时连接 https://helmetguard.seersgarden.top/update/latest.json 与 GitHub Releases，发布新 Release 后所有安装端均可自动收到更新。")
+                            }
+                        }
+                    }
                 }
 
                 if (page == "sensitivity") {

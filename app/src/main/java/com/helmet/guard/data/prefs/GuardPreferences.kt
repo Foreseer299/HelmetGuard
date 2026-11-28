@@ -49,6 +49,11 @@ class GuardPreferences(private val context: Context) {
         val sensitivityMode = stringPreferencesKey("detector_sensitivity_mode")
         val recentFalseAlarmCount = intPreferencesKey("recent_false_alarm_count")
         val customEventTagsRaw = stringPreferencesKey("custom_road_event_tags_v1")
+        val tagLookbackEnabled = booleanPreferencesKey("tag_lookback_enabled")
+        val tagLookbackSeconds = intPreferencesKey("tag_lookback_seconds")
+        val tagForwardSeconds = intPreferencesKey("tag_forward_seconds")
+        val autoCheckUpdate = booleanPreferencesKey("auto_check_app_update")
+        val customUpdateFeedUrl = stringPreferencesKey("custom_update_feed_url")
     }
 
     companion object {
@@ -96,6 +101,11 @@ class GuardPreferences(private val context: Context) {
         if (raw == null) DEFAULT_EVENT_TAGS
         else raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }.distinct().ifEmpty { DEFAULT_EVENT_TAGS }
     }
+    val tagLookbackEnabled: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.tagLookbackEnabled] ?: true }
+    val tagLookbackSeconds: Flow<Int> = context.guardDataStore.data.map { (it[Keys.tagLookbackSeconds] ?: 25).coerceIn(3, 45) }
+    val tagForwardSeconds: Flow<Int> = context.guardDataStore.data.map { (it[Keys.tagForwardSeconds] ?: 8).coerceIn(3, 30) }
+    val autoCheckUpdate: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.autoCheckUpdate] ?: true }
+    val customUpdateFeedUrl: Flow<String> = context.guardDataStore.data.map { it[Keys.customUpdateFeedUrl] ?: "" }
 
     suspend fun setAutoStartOnConnect(value: Boolean) = context.guardDataStore.edit { it[Keys.autoStartOnConnect] = value }
     suspend fun setMonitoringEnabled(value: Boolean) = context.guardDataStore.edit { it[Keys.monitoring] = value }
@@ -167,4 +177,10 @@ class GuardPreferences(private val context: Context) {
         val cleaned = tags.map { t -> t.trim().take(12) }.filter { t -> t.isNotEmpty() }.distinct()
         it[Keys.customEventTagsRaw] = cleaned.ifEmpty { DEFAULT_EVENT_TAGS }.joinToString("\n")
     }
+
+    suspend fun setTagLookbackEnabled(enabled: Boolean) = context.guardDataStore.edit { it[Keys.tagLookbackEnabled] = enabled }
+    suspend fun setTagLookbackSeconds(seconds: Int) = context.guardDataStore.edit { it[Keys.tagLookbackSeconds] = seconds.coerceIn(3, 45) }
+    suspend fun setTagForwardSeconds(seconds: Int) = context.guardDataStore.edit { it[Keys.tagForwardSeconds] = seconds.coerceIn(3, 30) }
+    suspend fun setAutoCheckUpdate(enabled: Boolean) = context.guardDataStore.edit { it[Keys.autoCheckUpdate] = enabled }
+    suspend fun setCustomUpdateFeedUrl(url: String) = context.guardDataStore.edit { it[Keys.customUpdateFeedUrl] = url.trim() }
 }

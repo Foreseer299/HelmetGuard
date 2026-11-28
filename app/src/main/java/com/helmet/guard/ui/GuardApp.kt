@@ -30,7 +30,9 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.helmet.guard.AppGraph
 import com.helmet.guard.service.HelmetGuardService
+import com.helmet.guard.ui.components.AppUpdateDialog
 import com.helmet.guard.ui.components.EmergencyDialog
+import com.helmet.guard.ui.components.LowBatteryDialog
 import com.helmet.guard.ui.icons.GuardIcons
 import com.helmet.guard.ui.icons.HealthAndSafety
 import com.helmet.guard.ui.screens.AnnouncementSettingsScreen
@@ -60,6 +62,8 @@ fun GuardApp(
     runServiceAction: (String, Intent.() -> Unit) -> Unit
 ) {
     EmergencyDialog(graph)
+    LowBatteryDialog(graph)
+    AppUpdateDialog(graph)
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val route = backStack?.destination?.route

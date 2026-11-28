@@ -21,6 +21,7 @@ object GuardNotifications {
     const val CHANNEL_EMERGENCY = "emergency_v2"
     const val MONITORING_ID = 1001
     const val EMERGENCY_ID = 911
+    const val LOW_BATTERY_ID = 1005
 
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -108,6 +109,19 @@ object GuardNotifications {
             builder.addAction(0, context.getString(R.string.action_send_now), action(context, HelmetGuardService.ACTION_SEND_NOW, state.eventId))
         }
         return builder.build()
+    }
+
+    fun lowBattery(context: Context, percent: Int, deviceName: String): Notification {
+        val detail = "$deviceName 当前电量仅剩 $percent%，为避免骑行途中安全监测与语音提醒中断，请及时充电。"
+        return NotificationCompat.Builder(context, CHANNEL_EMERGENCY)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("头盔电量过低（$percent%）")
+            .setContentText(detail)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
+            .setContentIntent(openApp(context))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .build()
     }
 
     private fun openApp(context: Context): PendingIntent = PendingIntent.getActivity(

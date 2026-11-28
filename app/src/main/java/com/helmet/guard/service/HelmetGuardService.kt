@@ -235,6 +235,15 @@ class HelmetGuardService : Service() {
                 "rejection" to result.snapshot.lastRejection?.name))
         }
         graph.runtime.update(sample, result.snapshot)
+        if (!simulation && graph.ble.state.value.isReady) {
+            val devName = graph.ble.state.value.device?.name ?: "智能头盔"
+            if (graph.runtime.evaluateBattery(sample, devName)) {
+                val manager = getSystemService(android.app.NotificationManager::class.java)
+                runCatching {
+                    manager?.notify(GuardNotifications.LOW_BATTERY_ID, GuardNotifications.lowBattery(this, sample.batteryPercent, devName))
+                }
+            }
+        }
         var alarmCode: String? = null
         result.incident?.let { candidate ->
             if (testMode) {

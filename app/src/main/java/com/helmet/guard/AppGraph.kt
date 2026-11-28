@@ -10,6 +10,7 @@ import com.helmet.guard.core.detector.AdvancedAccidentDetector
 import com.helmet.guard.core.detector.ReservedThresholdSyncGateway
 import com.helmet.guard.core.detector.ThresholdSyncGateway
 import com.helmet.guard.core.detector.toDetectorConfig
+import com.helmet.guard.core.update.AppUpdateManager
 import com.helmet.guard.core.diagnostics.DiagnosticExporter
 import com.helmet.guard.core.diagnostics.DiagnosticLogger
 import com.helmet.guard.core.location.NativeLocationProvider
@@ -33,19 +34,63 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+data class LowBatteryAlert(val percent: Int, val deviceName: String)
+
 class RuntimeStore {
     private val _telemetry = MutableStateFlow<TelemetrySample?>(null)
     val telemetry: StateFlow<TelemetrySample?> = _telemetry.asStateFlow()
     private val _detector = MutableStateFlow(DetectorSnapshot())
     val detector: StateFlow<DetectorSnapshot> = _detector.asStateFlow()
+    private val _lowBatteryAlert = MutableStateFlow<LowBatteryAlert?>(null)
+    val lowBatteryAlert: StateFlow<LowBatteryAlert?> = _lowBatteryAlert.asStateFlow()
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
+
+    private var warnedUnder10 = false
+    private var warnedCritical5 = false
 
     fun postMessage(message: String) { _messages.tryEmit(message) }
 
     fun update(sample: TelemetrySample, detector: DetectorSnapshot) {
         _telemetry.value = sample
         _detector.value = detector
+    }
+
+    fun evaluateBattery(sample: TelemetrySample, deviceName: String): Boolean {
+        if (!sample.batteryValid) return false
+        val pct = sample.batteryPercent
+        if (pct >= 15) {
+            warnedUnder10 = false
+            warnedCritical5 = false
+            _lowBatteryAlert.value = null
+            return false
+        }
+        if (pct > 10) {
+            _lowBatteryAlert.value = null
+            return false
+        }
+        if (pct <= 5 && !warnedCritical5) {
+            warnedCritical5 = true
+            warnedUnder10 = true
+            _lowBatteryAlert.value = LowBatteryAlert(pct, deviceName)
+            return true
+        }
+        if (!warnedUnder10) {
+            warnedUnder10 = true
+            _lowBatteryAlert.value = LowBatteryAlert(pct, deviceName)
+            return true
+        }
+        return false
+    }
+
+    fun resetBatteryWarningOnDisconnect() {
+        warnedUnder10 = false
+        warnedCritical5 = false
+        _lowBatteryAlert.value = null
+    }
+
+    fun dismissLowBatteryAlert() {
+        _lowBatteryAlert.value = null
     }
 
     fun updateDetector(detector: DetectorSnapshot) { _detector.value = detector }
@@ -110,12 +155,16 @@ class AppGraph(context: Context) {
     val sms = SmsPipeline(appContext, database)
     val recorder = TelemetryRecorder(appContext, database.telemetry())
     val reliability = DeviceReliabilityCenter(appContext)
+    val updater = AppUpdateManager(appContext)
     val runtime = RuntimeStore()
     val incidents = IncidentCoordinator(appContext, database, preferences, location, sms)
     private val diagnosticScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
     init {
         diagnosticScope.launch {
             ble.state.map { it.phase }.distinctUntilChanged().collect { phase ->
+                if (phase != com.helmet.guard.domain.ConnectionPhase.READY) {
+                    runtime.resetBatteryWarningOnDisconnect()
+                }
                 diagnostics.log("app", "ble", "connection", phase.name)
             }
         }

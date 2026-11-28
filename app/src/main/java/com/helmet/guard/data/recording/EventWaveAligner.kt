@@ -27,44 +27,48 @@ sealed interface WaveAlignmentResult {
 }
 
 /**
- * Automatically calibrates a user's manual road-condition button tap (e.g., "过坎", "减速带", "急刹车")
- * onto the actual IMU shock/rotation wave envelope:
- * - If a significant disturbance occurred within the preceding lookback window (default 25s),
- *   locks onto the strongest recent disturbance peak and expands across its contiguous wave envelope.
- * - If the road was calm before the tap (user pressed the tag right BEFORE hitting an obstacle),
- *   arms a 12-second forward capture window to lock onto the upcoming wave automatically.
+ * Calibrates a road-condition button tap onto the nearest IMU shock/rotation wave envelope.
+ * Supports toggling retrospective lookback ON/OFF and customizing both lookback & forward windows.
  */
 object EventWaveAligner {
-    const val LOOKBACK_WINDOW_MS = 25_000L
-    const val FORWARD_WINDOW_MS = 12_000L
+    const val DEFAULT_LOOKBACK_WINDOW_MS = 25_000L
+    const val DEFAULT_FORWARD_WINDOW_MS = 8_000L
     private const val SIGNIFICANT_ENERGY_THRESHOLD = 0.32f
     private const val CONTEXT_PAD_MS = 350L
     private const val MAX_HALF_SPAN_MS = 3_000L
 
-    fun alignOnTap(recentPoints: List<WavePoint>, tapTimeMs: Long): WaveAlignmentResult {
-        val windowStart = tapTimeMs - LOOKBACK_WINDOW_MS
+    fun alignOnTap(
+        recentPoints: List<WavePoint>,
+        tapTimeMs: Long,
+        lookbackEnabled: Boolean = true,
+        lookbackWindowMs: Long = DEFAULT_LOOKBACK_WINDOW_MS,
+        forwardWindowMs: Long = DEFAULT_FORWARD_WINDOW_MS
+    ): WaveAlignmentResult {
+        if (!lookbackEnabled || lookbackWindowMs <= 0L) {
+            return WaveAlignmentResult.AwaitForwardWave(tapTimeMs, tapTimeMs + forwardWindowMs)
+        }
+        val windowStart = tapTimeMs - lookbackWindowMs
         val candidates = recentPoints.filter { it.timestampMs in windowStart..tapTimeMs }
         if (candidates.isEmpty()) {
-            return WaveAlignmentResult.AwaitForwardWave(tapTimeMs, tapTimeMs + FORWARD_WINDOW_MS)
+            return WaveAlignmentResult.AwaitForwardWave(tapTimeMs, tapTimeMs + forwardWindowMs)
         }
-        // Prefer strong recent spikes; slight recency weighting breaks ties toward the latest bump.
         val peakIndex = candidates.indices.maxByOrNull { idx ->
             val p = candidates[idx]
             val ageSec = ((tapTimeMs - p.timestampMs).coerceAtLeast(0L)) / 1_000f
             val recencyFactor = 1f - (ageSec / 60f).coerceIn(0f, 0.25f)
             p.energy * recencyFactor
-        } ?: return WaveAlignmentResult.AwaitForwardWave(tapTimeMs, tapTimeMs + FORWARD_WINDOW_MS)
+        } ?: return WaveAlignmentResult.AwaitForwardWave(tapTimeMs, tapTimeMs + forwardWindowMs)
 
         val peak = candidates[peakIndex]
         if (peak.energy < SIGNIFICANT_ENERGY_THRESHOLD) {
-            return WaveAlignmentResult.AwaitForwardWave(tapTimeMs, tapTimeMs + FORWARD_WINDOW_MS)
+            return WaveAlignmentResult.AwaitForwardWave(tapTimeMs, tapTimeMs + forwardWindowMs)
         }
         return expandEnvelope(candidates, peakIndex)
     }
 
     fun alignForwardWindow(forwardPoints: List<WavePoint>, tapTimeMs: Long): WaveAlignmentResult.Aligned {
         if (forwardPoints.isEmpty()) {
-            return WaveAlignmentResult.Aligned(tapTimeMs - 800L, tapTimeMs + 1_200L, tapTimeMs, 1.0f)
+            return WaveAlignmentResult.Aligned(tapTimeMs - 500L, tapTimeMs + 1_500L, tapTimeMs, 1.0f)
         }
         val peakIndex = forwardPoints.indices.maxByOrNull { forwardPoints[it].energy } ?: 0
         val peak = forwardPoints[peakIndex]

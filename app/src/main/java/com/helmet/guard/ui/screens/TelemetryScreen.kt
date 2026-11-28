@@ -54,9 +54,13 @@ fun TelemetryScreen(
     val recentFalseAlarms by graph.preferences.recentFalseAlarmCount.collectAsState(initial = 0)
     val syncState by graph.thresholdSync.state.collectAsState()
     val eventTags by graph.preferences.eventTags.collectAsState(initial = GuardPreferences.DEFAULT_EVENT_TAGS)
+    val tagLookbackEnabled by graph.preferences.tagLookbackEnabled.collectAsState(initial = true)
+    val tagLookbackSeconds by graph.preferences.tagLookbackSeconds.collectAsState(initial = 25)
+    val tagForwardSeconds by graph.preferences.tagForwardSeconds.collectAsState(initial = 8)
 
     var showSpecialRecordDialog by remember { mutableStateOf(false) }
     var showTagManagerDialog by remember { mutableStateOf(false) }
+    var showAlignWindowDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     LazyColumn(
@@ -141,16 +145,21 @@ fun TelemetryScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            "连续记录支持骑行前后点标签自动锁定波动；短实验适合碰撞等单次测试",
+                            if (tagLookbackEnabled) "对齐窗口：前 ${tagLookbackSeconds}s + 后 ${tagForwardSeconds}s"
+                            else "对齐窗口：仅捕获按下后 ${tagForwardSeconds}s（适合提前按）",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f)
                         )
-                        TextButton(
-                            onClick = { showTagManagerDialog = true },
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                        ) {
-                            Text("管理标签")
+                        Row {
+                            TextButton(
+                                onClick = { showAlignWindowDialog = true },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                            ) { Text("对齐窗口") }
+                            TextButton(
+                                onClick = { showTagManagerDialog = true },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                            ) { Text("管理标签") }
                         }
                     }
                 } else {
@@ -167,7 +176,8 @@ fun TelemetryScreen(
                                 }
                             }
                             Text(
-                                "过坎/急刹前后随时点下方标签，自动对齐最近一次大波动",
+                                if (tagLookbackEnabled) "对齐窗口：前 ${tagLookbackSeconds}s + 后 ${tagForwardSeconds}s（点右侧可调）"
+                                else "对齐窗口：仅捕获按下后 ${tagForwardSeconds}s 内波动",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -194,7 +204,12 @@ fun TelemetryScreen(
                             FilledTonalButton(
                                 onClick = {
                                     scope.launch {
-                                        val feedback = graph.recorder.markRoadEvent(tag)
+                                        val feedback = graph.recorder.markRoadEvent(
+                                            tag = tag,
+                                            lookbackEnabled = tagLookbackEnabled,
+                                            lookbackSeconds = tagLookbackSeconds,
+                                            forwardSeconds = tagForwardSeconds
+                                        )
                                         graph.runtime.postMessage(feedback)
                                     }
                                 },
@@ -209,6 +224,13 @@ fun TelemetryScreen(
                             ) {
                                 Text(if (isPending) "⏳ $tag" else tag, fontWeight = FontWeight.SemiBold)
                             }
+                        }
+                        OutlinedButton(
+                            onClick = { showAlignWindowDialog = true },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Text("窗口 ${if (tagLookbackEnabled) "${tagLookbackSeconds}/${tagForwardSeconds}s" else "后${tagForwardSeconds}s"}")
                         }
                         OutlinedButton(
                             onClick = { showTagManagerDialog = true },
@@ -396,6 +418,101 @@ fun TelemetryScreen(
             }
         )
     }
+
+    if (showAlignWindowDialog) {
+        TagAlignmentWindowDialog(
+            initialLookbackEnabled = tagLookbackEnabled,
+            initialLookbackSeconds = tagLookbackSeconds,
+            initialForwardSeconds = tagForwardSeconds,
+            onDismiss = { showAlignWindowDialog = false },
+            onSave = { lbEnabled, lbSec, fwSec ->
+                scope.launch {
+                    graph.preferences.setTagLookbackEnabled(lbEnabled)
+                    graph.preferences.setTagLookbackSeconds(lbSec)
+                    graph.preferences.setTagForwardSeconds(fwSec)
+                }
+                showAlignWindowDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun TagAlignmentWindowDialog(
+    initialLookbackEnabled: Boolean,
+    initialLookbackSeconds: Int,
+    initialForwardSeconds: Int,
+    onDismiss: () -> Unit,
+    onSave: (Boolean, Int, Int) -> Unit
+) {
+    var lookbackEnabled by remember(initialLookbackEnabled) { mutableStateOf(initialLookbackEnabled) }
+    var lookbackSlider by remember(initialLookbackSeconds) { mutableFloatStateOf(initialLookbackSeconds.toFloat()) }
+    var forwardSlider by remember(initialForwardSeconds) { mutableFloatStateOf(initialForwardSeconds.toFloat()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(24.dp),
+        title = { Text("标签波动自动对齐窗口") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("匹配按下前的历史波动", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (lookbackEnabled) "适合过坎之后再掏手机补按标签"
+                            else "已关闭：每次仅捕获按下之后的未来波动（适合提前按标签）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = lookbackEnabled, onCheckedChange = { lookbackEnabled = it })
+                }
+
+                if (lookbackEnabled) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("往前（过去）查找时长", style = MaterialTheme.typography.bodyMedium)
+                            StatusPill("${lookbackSlider.toInt()} 秒", GuardBlue)
+                        }
+                        Slider(
+                            value = lookbackSlider,
+                            onValueChange = { lookbackSlider = it },
+                            valueRange = 3f..45f
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("往后（未来）捕获时长", style = MaterialTheme.typography.bodyMedium)
+                        StatusPill("${forwardSlider.toInt()} 秒", GuardCyan)
+                    }
+                    Slider(
+                        value = forwardSlider,
+                        onValueChange = { forwardSlider = it },
+                        valueRange = 3f..30f
+                    )
+                    Text(
+                        "拖动滑块调节按下标签后等待过坎/急刹波动的时间窗口（3～30 秒）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(lookbackEnabled, lookbackSlider.toInt(), forwardSlider.toInt()) }) {
+                Text("保存设置")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
 }
 
 @Composable

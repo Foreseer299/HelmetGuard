@@ -202,13 +202,23 @@ class TelemetryRecorder(
      * Marks a road event (e.g. "过坎", "减速带", "急刹车") during continuous recording and
      * automatically aligns it onto the nearest large IMU wave peak (retrospective 25s or forward 10s).
      */
-    suspend fun markRoadEvent(tag: String, nowMs: Long = System.currentTimeMillis()): String = mutex.withLock {
+    suspend fun markRoadEvent(
+        tag: String,
+        lookbackEnabled: Boolean = true,
+        lookbackSeconds: Int = 25,
+        forwardSeconds: Int = 8,
+        nowMs: Long = System.currentTimeMillis()
+    ): String = mutex.withLock {
         val cleaned = tag.trim()
         val current = _state.value
         val sessionId = current.activeSessionId ?: return@withLock "请先开始记录后再打标签"
         flushLocked()
         val markerId = nextMarkerId++
-        val recentRows = dao.samplesInWindow(sessionId, nowMs - EventWaveAligner.LOOKBACK_WINDOW_MS, nowMs)
+        val lookbackMs = lookbackSeconds.coerceIn(3, 45) * 1_000L
+        val forwardMs = forwardSeconds.coerceIn(3, 30) * 1_000L
+        val recentRows = if (lookbackEnabled) {
+            dao.samplesInWindow(sessionId, nowMs - lookbackMs, nowMs)
+        } else emptyList()
         val wavePoints = recentRows.map {
             WavePoint(
                 timestampMs = it.receivedAtMs,
@@ -216,7 +226,7 @@ class TelemetryRecorder(
                 angularSpeedDps = it.angularSpeedDps ?: 0f
             )
         }
-        return@withLock when (val aligned = EventWaveAligner.alignOnTap(wavePoints, nowMs)) {
+        return@withLock when (val aligned = EventWaveAligner.alignOnTap(wavePoints, nowMs, lookbackEnabled, lookbackMs, forwardMs)) {
             is WaveAlignmentResult.Aligned -> {
                 val count = dao.applyEventTag(sessionId, aligned.fromMs, aligned.toMs, cleaned, markerId)
                 val marker = EventMarkerSummary(
@@ -248,11 +258,12 @@ class TelemetryRecorder(
                     pendingForwardTag = cleaned
                 )
                 forwardMarkerJob?.cancel()
+                val captureSec = forwardSeconds.coerceIn(3, 30)
                 forwardMarkerJob = scope.launch {
-                    delay(8_000L)
+                    delay(forwardMs)
                     finalizeForwardEvent(sessionId, markerId, cleaned, nowMs)
                 }
-                "已预标「$cleaned」：正在捕获未来 8 秒内的过坎/颠簸波动并自动对齐…"
+                "已预标「$cleaned」：正在捕获未来 ${captureSec} 秒内的过坎/颠簸波动并自动对齐…"
             }
         }
     }
