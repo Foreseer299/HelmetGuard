@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
         }
         val actions = pendingPermissionActions.toList()
         pendingPermissionActions.clear()
+        syncSystemHelmetConnection()
         actions.forEach { action -> runCatching(action) }
     }
     private val companionChooser = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
@@ -68,6 +69,20 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         lifecycleScope.launch {
             if (appGraph.preferences.announcementsEnabled.first()) com.helmet.guard.service.AnnouncementService.start(this@MainActivity)
+            syncSystemHelmetConnection()
+        }
+    }
+
+    private fun syncSystemHelmetConnection() {
+        lifecycleScope.launch {
+            val ble = appGraph.ble
+            if (ble.isExplicitlyDisconnected) return@launch
+            val phase = ble.state.value.phase
+            if (phase !in setOf(com.helmet.guard.domain.ConnectionPhase.UNBOUND, com.helmet.guard.domain.ConnectionPhase.DISCONNECTED)) return@launch
+            val bound = appGraph.preferences.boundAddress.first()
+            val systemHelmet = ble.findSystemConnectedHelmet(bound, includeBondedFallback = true) ?: return@launch
+            startGuardService(HelmetGuardService.ACTION_CONNECT_ONLY)
+            ble.connect(systemHelmet.address, systemHelmet.name, autoAttachedFromSystem = true)
         }
     }
 

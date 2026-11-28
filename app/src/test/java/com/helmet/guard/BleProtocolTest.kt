@@ -109,5 +109,13 @@ class BleProtocolTest {
         }
     }
 
+    @Test fun `helmet name matcher accepts HelmetGuard and Hel prefixes case-insensitively`() {
+        assertTrue(HelmetProtocol.matchesHelmetName("HelmetGuard-S3-1A2B"))
+        assertTrue(HelmetProtocol.matchesHelmetName("hel-01"))
+        assertTrue(HelmetProtocol.matchesHelmetName("Helmet_Pro"))
+        assertEquals(false, HelmetProtocol.matchesHelmetName("Xiaomi Watch"))
+        assertEquals(false, HelmetProtocol.matchesHelmetName(null))
+    }
+
     private fun hex(value: String): ByteArray = value.trim().split(Regex("\\s+")).map { it.toInt(16).toByte() }.toByteArray()
 }

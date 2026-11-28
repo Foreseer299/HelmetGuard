@@ -89,11 +89,14 @@ class HelmetBleClient(private val context: Context) {
     private val operationGeneration = OperationGeneration()
     private var operationTimeout: Job? = null
 
+    private val incompatibleAddresses = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    val isExplicitlyDisconnected: Boolean get() = explicitDisconnect
+
     init {
         scope.launch {
             while (isActive) {
                 delay(1_000)
-                if (gatt != null && !hasPermissions()) {
+                if (gatt != null && !hasConnectPermission()) {
                     disconnect()
                     _state.value = _state.value.copy(phase = ConnectionPhase.PERMISSION_REQUIRED, message = "蓝牙权限已被关闭，请重新授权后连接")
                     continue
@@ -103,17 +106,92 @@ class HelmetBleClient(private val context: Context) {
                     SystemClock.elapsedRealtime() - maxOf(current.lastPacketElapsedMs, connectedElapsedMs) > 3_000
                 ) {
                     _state.value = current.copy(phase = ConnectionPhase.STALE, message = "连接存在，但传感器数据已中断")
+                } else if (gatt == null && !scannerRunning && !explicitDisconnect &&
+                    current.phase in setOf(ConnectionPhase.UNBOUND, ConnectionPhase.DISCONNECTED)
+                ) {
+                    findSystemConnectedHelmet(targetAddress)?.let { helmet ->
+                        connect(helmet.address, helmet.name, autoAttachedFromSystem = true)
+                    }
                 }
             }
         }
     }
 
+    fun hasConnectPermission(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+    } else true
+
     fun hasPermissions(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            hasConnectPermission()
     } else {
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
     }
+
+    @SuppressLint("MissingPermission")
+    fun findSystemConnectedHelmet(preferredAddress: String? = targetAddress, includeBondedFallback: Boolean = false): HelmetDevice? {
+        if (!hasConnectPermission()) return null
+        val btAdapter = adapter?.takeIf { runCatching { it.isEnabled }.getOrDefault(false) } ?: return null
+        val gattDevices = runCatching { manager?.getConnectedDevices(BluetoothProfile.GATT).orEmpty() }.getOrDefault(emptyList())
+        val bonded = runCatching { btAdapter.bondedDevices.orEmpty().toList() }.getOrDefault(emptyList())
+        val bondedConnected = bonded.filter { it.isSystemConnectedOrNull() == true }
+        val activeCandidates = (gattDevices + bondedConnected)
+            .distinctBy { it.address }
+            .filter { runCatching { it.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN) != BluetoothDevice.DEVICE_TYPE_CLASSIC }
+            .filterNot { it.address in incompatibleAddresses }
+        val matchedActive = activeCandidates.firstOrNull {
+            !preferredAddress.isNullOrBlank() && it.address.equals(preferredAddress, ignoreCase = true)
+        } ?: activeCandidates.firstOrNull {
+            HelmetProtocol.matchesHelmetName(runCatching { it.name }.getOrNull())
+        }
+        val matched = matchedActive ?: if (includeBondedFallback) {
+            val fallbackPool = bonded
+                .filter { runCatching { it.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN) != BluetoothDevice.DEVICE_TYPE_CLASSIC }
+                .filterNot { it.address in incompatibleAddresses }
+            fallbackPool.firstOrNull {
+                !preferredAddress.isNullOrBlank() && it.address.equals(preferredAddress, ignoreCase = true)
+            } ?: fallbackPool.firstOrNull {
+                HelmetProtocol.matchesHelmetName(runCatching { it.name }.getOrNull())
+            }
+        } else null
+        if (matched == null) return null
+        val name = runCatching { matched.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: HelmetProtocol.DEVICE_PREFIX
+        return HelmetDevice(
+            name = name,
+            address = matched.address,
+            lastSeenMs = System.currentTimeMillis(),
+            isCompatible = true,
+            isConnectable = true
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    fun knownSystemHelmets(): List<HelmetDevice> {
+        if (!hasConnectPermission()) return emptyList()
+        val btAdapter = adapter?.takeIf { runCatching { it.isEnabled }.getOrDefault(false) } ?: return emptyList()
+        val gattAddresses = runCatching { manager?.getConnectedDevices(BluetoothProfile.GATT).orEmpty().map { it.address }.toSet() }.getOrDefault(emptySet())
+        val devices = (runCatching { manager?.getConnectedDevices(BluetoothProfile.GATT).orEmpty() }.getOrDefault(emptyList()) +
+            runCatching { btAdapter.bondedDevices.orEmpty() }.getOrDefault(emptySet()))
+            .distinctBy { it.address }
+        return devices.mapNotNull { dev ->
+            val rawName = runCatching { dev.name }.getOrNull()
+            val connectedInSystem = dev.address in gattAddresses || dev.isSystemConnectedOrNull() == true
+            val isTarget = !targetAddress.isNullOrBlank() && dev.address.equals(targetAddress, ignoreCase = true)
+            if (!HelmetProtocol.matchesHelmetName(rawName) && !isTarget) return@mapNotNull null
+            HelmetDevice(
+                name = rawName?.takeIf { it.isNotBlank() } ?: HelmetProtocol.DEVICE_PREFIX,
+                address = dev.address,
+                rssi = if (connectedInSystem) -45 else null,
+                lastSeenMs = System.currentTimeMillis(),
+                isCompatible = dev.address !in incompatibleAddresses,
+                isConnectable = true
+            )
+        }
+    }
+
+    private fun BluetoothDevice.isSystemConnectedOrNull(): Boolean? = runCatching {
+        javaClass.getMethod("isConnected").invoke(this) as? Boolean
+    }.getOrNull()
 
     @SuppressLint("MissingPermission")
     fun startScan() {
@@ -138,7 +216,12 @@ class HelmetBleClient(private val context: Context) {
         // A second startScan with the same callback returns ALREADY_STARTED on several ROMs.
         if (scannerRunning) runCatching { scanner.stopScan(scanCallback) }
         scannerRunning = false
-        _devices.value = emptyList()
+        val seeded = knownSystemHelmets()
+        _devices.value = seeded
+        findSystemConnectedHelmet(targetAddress)?.let { connectedHelmet ->
+            connect(connectedHelmet.address, connectedHelmet.name, autoAttachedFromSystem = true)
+            return
+        }
         _state.value = _state.value.copy(phase = ConnectionPhase.SCANNING, message = "正在搜索附近 BLE 设备（12 秒）")
         runCatching {
             scannerRunning = true
@@ -168,9 +251,9 @@ class HelmetBleClient(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun connect(address: String) {
+    fun connect(address: String, fallbackName: String? = null, autoAttachedFromSystem: Boolean = false) {
         synchronized(operations) {
-        if (!hasPermissions()) {
+        if (!hasConnectPermission()) {
             _state.value = _state.value.copy(phase = ConnectionPhase.PERMISSION_REQUIRED, message = "缺少蓝牙权限")
             return
         }
@@ -183,6 +266,7 @@ class HelmetBleClient(private val context: Context) {
             _state.value = _state.value.copy(phase = ConnectionPhase.ERROR, message = "设备地址无效")
             return
         }
+        if (!autoAttachedFromSystem) incompatibleAddresses.remove(address)
         stopScan()
         explicitDisconnect = false
         targetAddress = address
@@ -195,11 +279,15 @@ class HelmetBleClient(private val context: Context) {
         completedSubscriptions = 0
         _audioCapabilities.value = null
         sequenceTracker.resetConnection()
-        _state.value = ConnectionState(ConnectionPhase.CONNECTING, HelmetDevice(runCatching { device.name }.getOrNull() ?: "HelmetGuard", address), message = "正在连接")
+        val resolvedName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: fallbackName?.takeIf { it.isNotBlank() }
+            ?: "HelmetGuard"
+        val connectingMessage = if (autoAttachedFromSystem) "已识别系统蓝牙 $resolvedName，正在同步头盔数据" else "正在连接 $resolvedName"
+        _state.value = ConnectionState(ConnectionPhase.CONNECTING, HelmetDevice(resolvedName, address), message = connectingMessage)
         gatt = runCatching { device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE) }.getOrNull()
         val active = gatt
         if (active == null) {
-            _state.value = _state.value.copy(phase = if (hasPermissions()) ConnectionPhase.ERROR else ConnectionPhase.PERMISSION_REQUIRED,
+            _state.value = _state.value.copy(phase = if (hasConnectPermission()) ConnectionPhase.ERROR else ConnectionPhase.PERMISSION_REQUIRED,
                 message = "系统未能建立蓝牙连接，请检查权限和蓝牙开关后重试")
             return
         }
@@ -349,7 +437,7 @@ class HelmetBleClient(private val context: Context) {
             val record = result.scanRecord
             val advertisedName = runCatching { result.device.name }.getOrNull() ?: record?.deviceName
             val advertisesService = record?.serviceUuids?.contains(ParcelUuid(HelmetProtocol.SERVICE_UUID)) == true
-            val matchesName = advertisedName?.startsWith(HelmetProtocol.DEVICE_PREFIX, ignoreCase = true) == true
+            val matchesName = HelmetProtocol.matchesHelmetName(advertisedName)
             val compatible = advertisesService || matchesName
             val name = advertisedName?.takeIf { it.isNotBlank() }
                 ?: if (compatible) "HelmetGuard（未命名）" else "未命名 BLE 设备"
@@ -399,6 +487,17 @@ class HelmetBleClient(private val context: Context) {
                     if (!runCatching { callbackGatt.requestMtu(HelmetProtocol.DESIRED_MTU) }.getOrDefault(false)) {
                         _state.value = _state.value.copy(mtu = 23)
                         discover(callbackGatt)
+                    } else {
+                        // When attaching to a BLE link already established in Android System Settings,
+                        // some OEM stacks suppress duplicate MTU callbacks; fall back to service discovery.
+                        scope.launch {
+                            delay(1_500)
+                            synchronized(operations) {
+                                if (callbackGatt === gatt && _state.value.phase == ConnectionPhase.NEGOTIATING) {
+                                    discover(callbackGatt)
+                                }
+                            }
+                        }
                     }
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> handleDisconnect(callbackGatt, "头盔连接已断开")
@@ -424,7 +523,8 @@ class HelmetBleClient(private val context: Context) {
             val telemetry = service?.getCharacteristic(HelmetProtocol.TELEMETRY_UUID)
             val events = service?.getCharacteristic(HelmetProtocol.EVENT_UUID)
             if (service == null || telemetry == null || events == null || service.getCharacteristic(HelmetProtocol.COMMAND_UUID) == null) {
-                failWithoutReconnect("该 BLE 设备不是兼容的 HelmetGuard（缺少 FFF0–FFF3 服务）")
+                callbackGatt.device?.address?.let { incompatibleAddresses.add(it) }
+                failWithoutReconnect("该蓝牙设备未包含头盔传感器服务（FFF0–FFF3）")
                 return
             }
             val audioService = callbackGatt.getService(HelmetAudioProtocol.SERVICE_UUID)

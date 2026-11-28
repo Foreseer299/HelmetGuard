@@ -1,43 +1,19 @@
 package com.helmet.guard.ui.screens
 
 import android.content.Intent
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
+import android.os.SystemClock
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.AddCircle
-import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Warning
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -48,14 +24,14 @@ import com.helmet.guard.core.detector.MockScenario
 import com.helmet.guard.domain.RecordingChannels
 import com.helmet.guard.domain.RecordingLabel
 import com.helmet.guard.service.HelmetGuardService
-import com.helmet.guard.ui.components.InfoCard
-import com.helmet.guard.ui.components.MiniLineChart
-import com.helmet.guard.ui.components.SectionTitle
-import com.helmet.guard.ui.components.StatusPill
+import com.helmet.guard.ui.components.*
 import com.helmet.guard.ui.theme.GuardBlue
 import com.helmet.guard.ui.theme.GuardCyan
 import com.helmet.guard.ui.theme.GuardGreen
+import com.helmet.guard.ui.theme.GuardOrange
+import com.helmet.guard.ui.theme.GuardPurple
 import com.helmet.guard.ui.theme.GuardRed
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -73,8 +49,17 @@ fun TelemetryScreen(
     var showRecordDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
+    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(sample?.receivedElapsedMs, connection.phase) {
+        while (true) {
+            now = SystemClock.elapsedRealtime()
+            delay(1_000)
+        }
+    }
+    val liveSample = sample?.takeIf { now - it.receivedElapsedMs in 0..5_000 }
+
     LaunchedEffect(sample) {
-        sample?.let {
+        sample?.takeIf { SystemClock.elapsedRealtime() - it.receivedElapsedMs in 0..5_000 }?.let {
             accHistory = (accHistory + it.accelerationG).takeLast(120)
             gyroHistory = (gyroHistory + it.angularSpeedDps).takeLast(120)
         }
@@ -82,84 +67,148 @@ fun TelemetryScreen(
 
     LazyColumn(
         Modifier.statusBarsPadding().padding(horizontal = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            Spacer(Modifier.height(8.dp))
-            SectionTitle("实时数据", "最近 120 帧 · 实时滚动曲线") {
-                StatusPill(if (recording.isRecording) "记录 ${recording.sampleCount} 帧" else if (connection.isReady) "实时" else "等待设备", if (recording.isRecording) GuardRed else GuardGreen)
-            }
-        }
-        item {
-            InfoCard {
-                SectionTitle("加速度", "单位：g · 曲线显示合加速度")
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    AxisValue("X 轴", sample?.ax, "g", GuardBlue)
-                    AxisValue("Y 轴", sample?.ay, "g", GuardCyan)
-                    AxisValue("Z 轴", sample?.az, "g", Color(0xFF8B5CF6))
-                    AxisValue("合计", sample?.accelerationG, "g", GuardRed)
+            RefinedHeader(
+                title = "实时数据",
+                subtitle = "最近 120 帧滚动波形与碰撞特征分析",
+                trailing = {
+                    StatusPill(
+                        when {
+                            recording.isRecording -> "记录 ${recording.sampleCount} 帧"
+                            liveSample != null -> "实时传输"
+                            else -> "等待设备"
+                        },
+                        when {
+                            recording.isRecording -> GuardRed
+                            liveSample != null -> GuardGreen
+                            else -> GuardOrange
+                        }
+                    )
                 }
-                MiniLineChart(accHistory, GuardBlue, Modifier.fillMaxWidth().height(130.dp))
-            }
+            )
         }
-        item {
-            InfoCard {
-                SectionTitle("角速度", "单位：°/s · 曲线显示合角速度")
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    AxisValue("X 轴", sample?.gx, "°/s", GuardBlue)
-                    AxisValue("Y 轴", sample?.gy, "°/s", GuardCyan)
-                    AxisValue("Z 轴", sample?.gz, "°/s", Color(0xFF8B5CF6))
-                    AxisValue("合计", sample?.angularSpeedDps, "°/s", GuardRed)
-                }
-                MiniLineChart(gyroHistory, GuardCyan, Modifier.fillMaxWidth().height(130.dp))
-            }
-        }
-        item {
-            InfoCard {
-                SectionTitle("倾角与姿态", "单位：°")
-                FeatureRow("横滚角", sample?.roll?.let { "%.1f°".format(it) } ?: "--")
-                FeatureRow("俯仰角", sample?.pitch?.let { "%.1f°".format(it) } ?: "--")
-                FeatureRow("航向角（相对）", sample?.yaw?.let { "%.1f°".format(it) } ?: "--")
-                SectionTitle("事故检测特征", detector.label)
-                FeatureRow("冲击峰值", "%.2f g".format(detector.features.peakAccelerationG))
-                FeatureRow("角速度峰值", "%.0f °/s".format(detector.features.peakAngularSpeedDps))
-                FeatureRow("姿态变化", "%.1f°".format(detector.features.orientationChangeDeg))
-                FeatureRow("碰撞前运动分", "%.2f".format(detector.features.preImpactMotionScore))
-                FeatureRow("碰撞后方差 / RMS", "%.3f / %.1f".format(detector.features.postImpactAccVariance, detector.features.postImpactGyroRms))
-            }
-        }
+
         item {
             if (recording.isRecording) {
                 Button(
                     onClick = { scope.launch { graph.recorder.stop() } },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = GuardRed)
-                ) { Icon(Icons.Outlined.Close, null); Spacer(Modifier.padding(4.dp)); Text("停止并保存记录") }
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = GuardRed)
+                ) {
+                    Icon(Icons.Outlined.Close, null, modifier = Modifier.size(19.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("停止并保存实验记录（${recording.sampleCount} 帧）", fontWeight = FontWeight.Bold)
+                }
             } else {
-                Button(onClick = { showRecordDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Outlined.AddCircle, null); Spacer(Modifier.padding(4.dp)); Text("开始参数记录")
+                Button(
+                    onClick = { showRecordDialog = true },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Icon(Icons.Outlined.AddCircle, null, modifier = Modifier.size(19.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("开始参数记录", fontWeight = FontWeight.Bold)
                 }
             }
         }
-        item { SectionTitle("算法实验室", "生成可复现实验数据；模拟事故绝不会发送真实短信") }
+
         item {
             InfoCard {
-                MockScenario.entries.forEach { scenario ->
-                    OutlinedButton(
-                        onClick = {
-                            startMonitoring()
-                            runServiceAction(HelmetGuardService.ACTION_RUN_SIMULATION) { putExtra(HelmetGuardService.EXTRA_SCENARIO, scenario.name) }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(if (scenario == MockScenario.CRASH) Icons.Outlined.Build else Icons.Outlined.PlayArrow, null)
-                        Spacer(Modifier.padding(4.dp))
-                        Text("运行：${scenario.displayName}")
+                SectionTitle("三轴加速度", "单位：g · 波形展示合加速度")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AxisTile("X 轴", liveSample?.ax, "g", GuardBlue, Modifier.weight(1f))
+                    AxisTile("Y 轴", liveSample?.ay, "g", GuardCyan, Modifier.weight(1f))
+                    AxisTile("Z 轴", liveSample?.az, "g", GuardPurple, Modifier.weight(1f))
+                    AxisTile("合计", liveSample?.accelerationG, "g", GuardRed, Modifier.weight(1f))
+                }
+                MiniLineChart(
+                    accHistory,
+                    GuardBlue,
+                    Modifier.fillMaxWidth().height(126.dp),
+                    emptyHint = "连接头盔或运行下方演练后显示加速度波形"
+                )
+            }
+        }
+
+        item {
+            InfoCard {
+                SectionTitle("三轴角速度", "单位：°/s · 波形展示合角速度")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AxisTile("X 轴", liveSample?.gx, "°/s", GuardBlue, Modifier.weight(1f))
+                    AxisTile("Y 轴", liveSample?.gy, "°/s", GuardCyan, Modifier.weight(1f))
+                    AxisTile("Z 轴", liveSample?.gz, "°/s", GuardPurple, Modifier.weight(1f))
+                    AxisTile("合计", liveSample?.angularSpeedDps, "°/s", GuardOrange, Modifier.weight(1f))
+                }
+                MiniLineChart(
+                    gyroHistory,
+                    GuardCyan,
+                    Modifier.fillMaxWidth().height(126.dp),
+                    emptyHint = "连接头盔或运行下方演练后显示角速度波形"
+                )
+            }
+        }
+
+        item {
+            InfoCard {
+                SectionTitle("姿态倾角与检测特征", detector.label)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AngleTile("横滚 Roll", liveSample?.roll, Modifier.weight(1f))
+                    AngleTile("俯仰 Pitch", liveSample?.pitch, Modifier.weight(1f))
+                    AngleTile("航向 Yaw", liveSample?.yaw, Modifier.weight(1f))
+                }
+                RefinedDivider()
+                FeatureRow("冲击峰值", "%.2f g".format(detector.features.peakAccelerationG))
+                FeatureRow("角速度峰值", "%.0f °/s".format(detector.features.peakAngularSpeedDps))
+                FeatureRow("姿态变化角", "%.1f°".format(detector.features.orientationChangeDeg))
+                FeatureRow("碰撞前运动分", "%.2f".format(detector.features.preImpactMotionScore))
+                FeatureRow("碰撞后方差 / RMS", "%.3f / %.1f".format(detector.features.postImpactAccVariance, detector.features.postImpactGyroRms))
+            }
+        }
+
+        item { RefinedSection("算法模拟演练", "断开头盔后可回放标准实验波形，绝不会发送真实短信") }
+        item {
+            InfoCard {
+                val nonCrash = MockScenario.entries.filter { it != MockScenario.CRASH }
+                nonCrash.chunked(2).forEach { pair ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        pair.forEach { scenario ->
+                            OutlinedButton(
+                                onClick = {
+                                    startMonitoring()
+                                    runServiceAction(HelmetGuardService.ACTION_RUN_SIMULATION) {
+                                        putExtra(HelmetGuardService.EXTRA_SCENARIO, scenario.name)
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Outlined.PlayArrow, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(scenario.displayName, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
                     }
                 }
-                Text("模拟实验需先断开头盔；若要保存曲线，请先新建记录并勾选“标记为模拟数据”。减速带与头盔掉落应被算法排除。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                FilledTonalButton(
+                    onClick = {
+                        startMonitoring()
+                        runServiceAction(HelmetGuardService.ACTION_RUN_SIMULATION) {
+                            putExtra(HelmetGuardService.EXTRA_SCENARIO, MockScenario.CRASH.name)
+                        }
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().height(46.dp)
+                ) {
+                    Icon(Icons.Outlined.Warning, null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("运行：${MockScenario.CRASH.displayName}（触发演练倒计时）", fontWeight = FontWeight.SemiBold)
+                }
+                RefinedNote("减速带与头盔掉落用于验证误报排除；如需导出波形，请先开启上方“开始参数记录”并勾选“标记为模拟数据”。")
             }
-            Spacer(Modifier.height(24.dp))
         }
     }
 
@@ -169,7 +218,9 @@ fun TelemetryScreen(
             onStart = { label, notes, channels, simulation ->
                 showRecordDialog = false
                 startMonitoring()
-                scope.launch { graph.recorder.start(label, notes, channels, connection.device?.name ?: "未连接/模拟", simulation) }
+                scope.launch {
+                    graph.recorder.start(label, notes, channels, connection.device?.name ?: "未连接/模拟", simulation)
+                }
             }
         )
     }
@@ -190,33 +241,40 @@ private fun RecordingDialog(
     var features by remember { mutableStateOf(true) }
     var simulation by remember { mutableStateOf(false) }
     val channels = RecordingChannels(acceleration, gyroscope, attitude, device, features)
+
     AlertDialog(
         onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(24.dp),
         title = { Text("新建实验记录") },
         text = {
             Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("场景标签", fontWeight = FontWeight.SemiBold)
                 FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(RecordingLabel.NORMAL_RIDE, RecordingLabel.SPEED_BUMP, RecordingLabel.HELMET_DROP).forEach {
+                    RecordingLabel.entries.forEach {
                         FilterChip(selected = label == it, onClick = { label = it }, label = { Text(it.displayName) })
                     }
                 }
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(RecordingLabel.EMERGENCY_BRAKE, RecordingLabel.CRASH_TEST, RecordingLabel.OTHER).forEach {
-                        FilterChip(selected = label == it, onClick = { label = it }, label = { Text(it.displayName) })
-                    }
-                }
-                Text("记录参数", fontWeight = FontWeight.SemiBold)
+                Text("采集通道", fontWeight = FontWeight.SemiBold)
                 ChannelCheck("加速度", acceleration) { acceleration = it }
                 ChannelCheck("角速度", gyroscope) { gyroscope = it }
-                ChannelCheck("姿态", attitude) { attitude = it }
+                ChannelCheck("姿态倾角", attitude) { attitude = it }
                 ChannelCheck("设备状态", device) { device = it }
                 ChannelCheck("检测器特征", features) { features = it }
                 ChannelCheck("标记为模拟数据", simulation) { simulation = it }
-                OutlinedTextField(notes, { notes = it.take(120) }, label = { Text("实验备注（可选）") }, modifier = Modifier.fillMaxWidth(), maxLines = 2)
+                OutlinedTextField(
+                    value = notes,
+                    onValueChange = { notes = it.take(120) },
+                    label = { Text("实验备注（可选）") },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 2
+                )
             }
         },
-        confirmButton = { Button(onClick = { onStart(label, notes, channels, simulation) }, enabled = channels.hasAny) { Text("开始记录") } },
+        confirmButton = {
+            Button(onClick = { onStart(label, notes, channels, simulation) }, enabled = channels.hasAny) {
+                Text("开始记录")
+            }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
 }
@@ -225,23 +283,51 @@ private fun RecordingDialog(
 private fun ChannelCheck(label: String, checked: Boolean, change: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked, change)
-        Text(label)
+        Text(label, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
 @Composable
-private fun AxisValue(label: String, value: Float?, unit: String, color: Color) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = color, fontWeight = FontWeight.Bold)
-        Text(if (value == null) "--" else "%.2f".format(value), fontWeight = FontWeight.SemiBold)
-        Text(unit, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun AxisTile(label: String, value: Float?, unit: String, color: Color, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        color = color.copy(alpha = 0.08f),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Column(
+            Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(label, style = MaterialTheme.typography.labelSmall, color = color, fontWeight = FontWeight.Bold)
+            Text(if (value == null) "--" else "%.2f".format(value), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Text(unit, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun AngleTile(label: String, value: Float?, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Column(
+            Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(value?.let { "%.1f°".format(it) } ?: "--", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        }
     }
 }
 
 @Composable
 private fun FeatureRow(label: String, value: String) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, fontWeight = FontWeight.SemiBold)
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
     }
 }

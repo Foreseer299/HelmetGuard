@@ -3,62 +3,82 @@ package com.helmet.guard.ui.screens
 import android.content.Intent
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Call
-import androidx.compose.material.icons.outlined.Notifications
-import androidx.compose.material.icons.outlined.Phone
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.runtime.key
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import com.helmet.guard.BuildConfig
 import com.helmet.guard.AppGraph
+import com.helmet.guard.BuildConfig
 import com.helmet.guard.core.sms.SmsConfirmationService
-import com.helmet.guard.ui.components.RefinedGroup as InfoCard
-import com.helmet.guard.ui.components.RefinedHeader
-import com.helmet.guard.ui.components.RefinedSubpageHeader
-import com.helmet.guard.ui.components.RefinedRow
-import com.helmet.guard.ui.components.RefinedNote
+import com.helmet.guard.ui.components.BrandBannerCard
 import com.helmet.guard.ui.components.DiagnosticExportButton
-import androidx.activity.compose.BackHandler
-import androidx.compose.runtime.saveable.rememberSaveable
-import com.helmet.guard.ui.components.RefinedSection as SectionTitle
+import com.helmet.guard.ui.components.RefinedDivider
+import com.helmet.guard.ui.components.RefinedGroup
+import com.helmet.guard.ui.components.RefinedHeader
+import com.helmet.guard.ui.components.RefinedNote
+import com.helmet.guard.ui.components.RefinedRow
+import com.helmet.guard.ui.components.RefinedSection
+import com.helmet.guard.ui.components.RefinedSubpageHeader
 import com.helmet.guard.ui.components.StatusPill
+import com.helmet.guard.ui.icons.GuardIcons
+import com.helmet.guard.ui.theme.GuardBlue
+import com.helmet.guard.ui.theme.GuardCyan
 import com.helmet.guard.ui.theme.GuardGreen
 import com.helmet.guard.ui.theme.GuardOrange
+import com.helmet.guard.ui.theme.GuardPurple
 import com.helmet.guard.ui.theme.GuardRed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -81,19 +101,27 @@ fun SettingsScreen(
     val countdown by graph.preferences.countdownSeconds.collectAsState(initial = 15)
     val riderName by graph.preferences.riderName.collectAsState(initial = "骑手")
     val riderPhone by graph.preferences.riderPhone.collectAsState(initial = "")
+    val announcementsEnabled by graph.preferences.announcementsEnabled.collectAsState(initial = false)
     val oemConfirmed by graph.preferences.oemSetupConfirmed.collectAsState(initial = false)
     val systemRevision = rememberSystemSettingsRevision()
     var permissionRevision by remember { mutableStateOf(0) }
     val subscriptions = remember(systemRevision, permissionRevision) { graph.sms.availableSubscriptions() }
     var page by rememberSaveable { mutableStateOf<String?>(null) }
+
     fun openSystem(intent: Intent) {
         runCatching { context.startActivity(intent) }.onFailure {
             runCatching { context.startActivity(graph.reliability.appDetailsIntent()) }
                 .onFailure { graph.runtime.postMessage("无法打开该系统页面，请在手机设置中找到 HelmetGuard。") }
         }
     }
+
     val guide = graph.reliability.guide()
-    val checks = graph.reliability.checks(contacts.count { it.enabled }, subscriptions.any { it.first == selectedSim } || (selectedSim < 0 && subscriptions.size == 1), oemConfirmed)
+    val enabledContacts = contacts.count { it.enabled }
+    val simReady = subscriptions.any { it.first == selectedSim } || (selectedSim < 0 && subscriptions.size == 1)
+    val checks = graph.reliability.checks(enabledContacts, simReady, oemConfirmed)
+    val passedChecks = checks.count { it.passed }
+    val allPassed = passedChecks == checks.size
+
     var localCountdown by remember(countdown) { mutableFloatStateOf(countdown.toFloat()) }
     var editRider by remember { mutableStateOf(false) }
     val testContact = contacts.filter { it.enabled && graph.sms.isTestRecipient(it.phone) }.minByOrNull { it.priority }
@@ -144,166 +172,463 @@ fun SettingsScreen(
     }
 
     fun returnToSettings() {
-        if (testDelay > 0) { testJob?.cancel(); testResult = "已取消本次测试。" }
+        if (testDelay > 0) {
+            testJob?.cancel()
+            testResult = "已取消本次测试。"
+        }
         page = null
     }
+
     BackHandler(page != null) { returnToSettings() }
-    key(page) { LazyColumn(
-        Modifier.statusBarsPadding().padding(horizontal = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        if (page == null) {
-            item { RefinedHeader("设置", "把守护、提醒与日常使用安排好") }
-            item {
-                InfoCard {
-                    RefinedRow("使用前检查", "${checks.count { it.passed }}/${checks.size} 项已设置 · ${guide.systemName}", Icons.Outlined.Lock,
-                        onClick = { page = "permissions" }, trailing = {
-                            StatusPill(if (checks.all { it.passed }) "查看" else "待完善", if (checks.all { it.passed }) GuardGreen else GuardOrange)
-                        })
-                }
-            }
-            item { SectionTitle("求救与保护") }
-            item {
-                InfoCard {
-                    RefinedRow("紧急联系人", "${contacts.count { it.enabled }} 位启用 · 求救时接收短信", Icons.Outlined.Call, openContacts)
-                    RefinedRow("短信发送与无障碍", if (smsAssistConnected) "确认辅助已连接 · 发送测试与 SIM 设置" else "系统要求点“发送”时，在这里配置确认辅助", Icons.Outlined.Phone, { page = "sms" })
-                    RefinedRow("求救资料与倒计时", "$riderName · ${countdown} 秒后自动求救", Icons.Outlined.Info, { page = "rescue" })
-                }
-            }
-            item { SectionTitle("守护启动方式") }
-            item {
-                InfoCard {
-                    RefinedRow("连接后自动开启守护", if (autoStart) "头盔连接就绪时开启；首页仍可结束本次守护" else "扫描和连接只连接设备，由首页开启守护", trailing = {
-                        Switch(autoStart, { value -> scope.launch { graph.preferences.setAutoStartOnConnect(value) } })
-                    })
-                    RefinedNote("默认关闭。修改后从下次连接就绪时生效，不影响通讯提醒的独立开关。")
-                }
-            }
-            item { SectionTitle("日常使用") }
-            item {
-                InfoCard {
-                    RefinedRow("通讯与语音", "短信、来电、接单提醒与离线音色", Icons.Outlined.Notifications, openAnnouncements)
-                    RefinedRow("权限与后台运行", "检查授权，减少锁屏后服务中断", Icons.Outlined.Lock, { page = "permissions" })
-                }
-            }
-            item { SectionTitle("帮助与诊断") }
-            item {
-                InfoCard {
-                    Text("导出诊断日志", style = MaterialTheme.typography.titleMedium)
-                    RefinedNote("自动保存运行日志；导出上次成功保存之后的全部记录。取消或保存失败不会跳过日志。不包含通知正文、联系人号码或音频。")
-                    DiagnosticExportButton(graph)
-                }
-            }
-            item { RefinedNote("HelmetGuard ${BuildConfig.VERSION_NAME} · 每一次出发，都有回应") }
-        } else {
-            item { RefinedSubpageHeader(
-                when (page) { "sms" -> "短信发送与无障碍"; "rescue" -> "求救资料与倒计时"; else -> "权限与后台运行" },
-                when (page) { "sms" -> "先授权，再验证这台手机能否自动发送"; "rescue" -> "让联系人知道是谁需要帮助"; else -> "返回本页后会重新检查系统状态" },
-                ::returnToSettings
-            ) }
-            if (page == "permissions") {
+
+    key(page) {
+        LazyColumn(
+            Modifier.statusBarsPadding().padding(horizontal = 18.dp),
+            contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            if (page == null) {
                 item {
-                    InfoCard {
-                        Text("应用权限", style = MaterialTheme.typography.titleMedium)
-                        Button(onClick = { requestPermissions { permissionRevision++ } }, modifier = Modifier.fillMaxWidth()) { Text("检查并申请必要权限") }
-                        RefinedRow("打开系统应用设置", "如果曾选择“不再询问”，请在系统内手动允许。", Icons.Outlined.Lock, { openSystem(graph.reliability.appDetailsIntent()) })
-                        RefinedRow("通知设置", "允许事故通知，才能及时处理误报。", Icons.Outlined.Notifications, { openSystem(graph.reliability.notificationSettingsIntent()) })
-                    }
+                    RefinedHeader("设置", "集中管理事故求救、骑行播报与系统可靠性")
                 }
-                item { SectionTitle("检查结果", "设置完成不等于短信已送达，请另做发送实测。") }
-                items(checks.size) { index ->
-                    val check = checks[index]
-                    InfoCard {
-                        RefinedRow(check.title, check.detail, trailing = {
-                            Text(if (check.passed) "已设置" else "待设置", color = if (check.passed) GuardGreen else GuardOrange, style = MaterialTheme.typography.labelMedium)
-                        })
-                    }
-                }
-                item { SectionTitle("${guide.brand} 后台运行") }
                 item {
-                    InfoCard {
-                        guide.steps.forEachIndexed { index, step -> Text("${index + 1}. $step", style = MaterialTheme.typography.bodyMedium) }
-                        RefinedNote(guide.caution)
-                        OutlinedButton(onClick = { openSystem(graph.reliability.batteryOptimizationIntent()) }, modifier = Modifier.fillMaxWidth()) { Text("检查电池优化") }
-                        graph.reliability.launchManufacturerManager()?.let { intent ->
-                            TextButton(onClick = { openSystem(intent) }) { Text("打开系统后台管理") }
+                    BrandBannerCard(onClick = { page = "permissions" }) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Box(
+                                Modifier.size(44.dp).background(Color.White.copy(alpha = 0.16f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(GuardIcons.ShieldCheck, null, tint = Color.White, modifier = Modifier.size(24.dp))
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("使用前检查", color = Color.White, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "已完成 $passedChecks/${checks.size} 项权限与后台保护 · ${guide.systemName}",
+                                    color = Color.White.copy(alpha = 0.82f),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            StatusPill(
+                                if (allPassed) "已就绪" else "待完善",
+                                if (allPassed) GuardGreen else GuardOrange,
+                                onHero = true
+                            )
+                            Icon(
+                                Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                                null,
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
-                        RefinedRow("已完成后台设置", "仅在按上方指引设置后开启。", trailing = {
-                            Switch(oemConfirmed, { scope.launch { graph.preferences.setOemSetupConfirmed(it) } })
-                        })
-                        RefinedNote("后台定位需在系统应用权限中选择“始终允许”。不同系统菜单可能略有区别。")
+                        LinearProgressIndicator(
+                            progress = { if (checks.isEmpty()) 1f else passedChecks.toFloat() / checks.size },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                            color = Color.White,
+                            trackColor = Color.White.copy(alpha = 0.22f)
+                        )
                     }
                 }
-            }
-            if (page == "rescue") {
+
+                item { RefinedSection("事故求救") }
                 item {
-                    InfoCard {
-                        RefinedRow("紧急联系人", "${contacts.count { it.enabled }} 位启用 · 管理接收求救信息的人", Icons.Outlined.Call, openContacts)
-                        RefinedRow("我的求救资料", "$riderName · ${riderPhone.ifBlank { "尚未填写回拨电话" }}", Icons.Outlined.Info, { editRider = true })
+                    RefinedGroup {
+                        RefinedRow(
+                            title = "紧急联系人",
+                            detail = if (enabledContacts > 0) "倒计时结束后接收定位与求救短信" else "请至少添加并启用 1 位接收人",
+                            icon = Icons.Outlined.Call,
+                            iconTint = GuardRed,
+                            valueText = if (enabledContacts > 0) "$enabledContacts 位启用" else "未配置",
+                            onClick = openContacts
+                        )
+                        RefinedDivider(indented = true)
+                        RefinedRow(
+                            title = "短信发送与无障碍",
+                            detail = if (smsAssistConnected) "确认辅助已连接 · SIM 选择与发送实测" else "SIM 卡选择、弹窗确认辅助与锁屏实测",
+                            icon = GuardIcons.Sms,
+                            iconTint = GuardBlue,
+                            valueText = if (simReady) "SIM 就绪" else "待选卡",
+                            onClick = { page = "sms" }
+                        )
+                        RefinedDivider(indented = true)
+                        RefinedRow(
+                            title = "求救资料与倒计时",
+                            detail = "短信署名、回拨电话与误报缓冲时间",
+                            icon = Icons.Outlined.Info,
+                            iconTint = GuardOrange,
+                            valueText = "${riderName.ifBlank { "骑手" }} · ${countdown}秒",
+                            onClick = { page = "rescue" }
+                        )
                     }
                 }
-                item { SectionTitle("误报取消时间") }
+
+                item { RefinedSection("骑行与播报") }
                 item {
-                    InfoCard {
-                        Text("自动求救倒计时：${localCountdown.toInt()} 秒", style = MaterialTheme.typography.titleMedium)
-                        Slider(localCountdown, { localCountdown = it }, valueRange = 5f..30f, steps = 24,
-                            onValueChangeFinished = { scope.launch { graph.preferences.setCountdownSeconds(localCountdown.toInt()) } })
-                        RefinedNote("检测到事故后，先给你这段时间确认安全。未取消时才会获取位置并提交求救短信。")
+                    RefinedGroup {
+                        RefinedRow(
+                            title = "通讯与语音",
+                            detail = "来电、短信、接单播报与本地离线音色",
+                            icon = GuardIcons.Speaker,
+                            iconTint = GuardCyan,
+                            valueText = if (announcementsEnabled) "已开启" else "已关闭",
+                            onClick = openAnnouncements
+                        )
+                        RefinedDivider(indented = true)
+                        RefinedRow(
+                            title = "连接后自动开启守护",
+                            detail = if (autoStart) "头盔蓝牙就绪后自动开启安全监测" else "连接头盔后在首页手动开启安全监测",
+                            icon = GuardIcons.Helmet,
+                            iconTint = GuardPurple,
+                            trailing = {
+                                Switch(
+                                    checked = autoStart,
+                                    onCheckedChange = { value -> scope.launch { graph.preferences.setAutoStartOnConnect(value) } }
+                                )
+                            }
+                        )
                     }
                 }
-                item { RefinedNote("建议骑行前完成一次模拟演练，熟悉取消和立即求救操作。") }
-            }
-            if (page == "sms") {
+
+                item { RefinedSection("排障与支持") }
                 item {
-                    InfoCard {
-                        Text("短信确认辅助", style = MaterialTheme.typography.titleMedium)
-                        StatusPill(if (smsAssistConnected) "辅助已连接" else "辅助未连接", if (smsAssistConnected) GuardGreen else GuardOrange)
-                        RefinedNote("如果系统每次发短信都要求点“发送”，可启用此无障碍服务。它只协助确认本应用发起的求救短信，不代替系统授权或身份验证。")
-                        Button(onClick = { showSmsAssistConsent = true }, modifier = Modifier.fillMaxWidth()) { Text("管理短信确认辅助") }
-                        RefinedNote("在系统“无障碍”的已安装服务中，找到“HelmetGuard 求救短信确认辅助”并开启。")
+                    RefinedGroup(verticalSpacing = 10.dp) {
+                        RefinedRow(
+                            title = "增量诊断日志",
+                            detail = "仅导出上次保存后的运行记录，不含短信正文、号码或音频",
+                            icon = GuardIcons.Tune,
+                            iconTint = GuardBlue
+                        )
+                        DiagnosticExportButton(graph)
                     }
                 }
-                item { SectionTitle("选择发送 SIM") }
+
                 item {
-                    InfoCard {
-                        if (subscriptions.isEmpty()) {
-                            RefinedNote("未读取到 SIM，请检查电话权限和插卡状态。")
-                            OutlinedButton(onClick = { requestPermissions { permissionRevision++ } }, modifier = Modifier.fillMaxWidth()) { Text("检查电话与短信权限") }
+                    Text(
+                        "HelmetGuard v${BuildConfig.VERSION_NAME} · 每一次出发，都有回应",
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        textAlign = TextAlign.Center,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                item {
+                    RefinedSubpageHeader(
+                        title = when (page) {
+                            "sms" -> "短信发送与无障碍"
+                            "rescue" -> "求救资料与倒计时"
+                            else -> "使用前检查 · 权限与后台"
+                        },
+                        subtitle = when (page) {
+                            "sms" -> "选定求救 SIM 卡，并验证亮屏与锁屏自动发送"
+                            "rescue" -> "完善短信署名信息与误报取消缓冲时间"
+                            else -> "返回本页后会自动刷新系统授权状态"
+                        },
+                        onBack = ::returnToSettings
+                    )
+                }
+
+                if (page == "permissions") {
+                    item {
+                        RefinedGroup(verticalSpacing = 10.dp) {
+                            Button(
+                                onClick = { requestPermissions { permissionRevision++ } },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) { Text("检查并申请必要权限", fontWeight = FontWeight.SemiBold) }
+                            RefinedDivider()
+                            RefinedRow(
+                                "打开系统应用设置",
+                                "若曾选择“不再询问”，或需开启始终允许定位",
+                                Icons.Outlined.Lock,
+                                onClick = { openSystem(graph.reliability.appDetailsIntent()) }
+                            )
+                            RefinedDivider(indented = true)
+                            RefinedRow(
+                                "通知设置",
+                                "保持事故警报通知开启，以便锁屏及时取消误报",
+                                Icons.Outlined.Notifications,
+                                iconTint = GuardOrange,
+                                onClick = { openSystem(graph.reliability.notificationSettingsIntent()) }
+                            )
                         }
-                        subscriptions.forEach { (id, name) ->
-                            RefinedRow(name, if (selectedSim == id || selectedSim < 0 && subscriptions.size == 1) "当前求救 SIM" else "点击使用这张卡", onClick = { scope.launch { graph.preferences.setSmsSubscriptionId(id) } }, trailing = {
-                                androidx.compose.material3.RadioButton(selectedSim == id || selectedSim < 0 && subscriptions.size == 1,
-                                    onClick = { scope.launch { graph.preferences.setSmsSubscriptionId(id) } })
-                            })
+                    }
+
+                    item {
+                        RefinedSection(
+                            "检查清单（$passedChecks/${checks.size}）",
+                            "未完成项已置顶；全部就绪后仍建议做一次短信实测"
+                        )
+                    }
+                    item {
+                        val orderedChecks = checks.sortedBy { it.passed }
+                        RefinedGroup(verticalSpacing = 4.dp) {
+                            orderedChecks.forEachIndexed { index, check ->
+                                if (index > 0) RefinedDivider(indented = true)
+                                RefinedRow(
+                                    title = check.title,
+                                    detail = check.detail,
+                                    icon = if (check.passed) Icons.Outlined.CheckCircle else Icons.Outlined.Warning,
+                                    iconTint = if (check.passed) GuardGreen else GuardOrange,
+                                    trailing = {
+                                        StatusPill(
+                                            if (check.passed) "已设置" else "待设置",
+                                            if (check.passed) GuardGreen else GuardOrange
+                                        )
+                                    }
+                                )
+                            }
                         }
-                        RefinedNote("双卡手机需明确选择。拔出所选 SIM 后请重新设置，不会自动换另一张卡发送。")
+                    }
+
+                    item { RefinedSection("${guide.brand} 后台保活指引") }
+                    item {
+                        RefinedGroup(verticalSpacing = 10.dp) {
+                            guide.steps.forEachIndexed { index, step ->
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                        shape = CircleShape,
+                                        modifier = Modifier.size(22.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                "${index + 1}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                    Text(step, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                }
+                            }
+                            RefinedNote(guide.caution)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(
+                                    onClick = { openSystem(graph.reliability.batteryOptimizationIntent()) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("忽略电池优化") }
+                                graph.reliability.launchManufacturerManager()?.let { intent ->
+                                    OutlinedButton(
+                                        onClick = { openSystem(intent) },
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("系统后台管理") }
+                                }
+                            }
+                            RefinedDivider()
+                            RefinedRow(
+                                "已完成后台设置",
+                                "按上方品牌指引逐项开启后勾选确认",
+                                trailing = {
+                                    Switch(oemConfirmed, { scope.launch { graph.preferences.setOemSetupConfirmed(it) } })
+                                }
+                            )
+                        }
                     }
                 }
-                item { SectionTitle("发送前实测", "测试短信会注明“无需救援”，可能产生普通短信费用。") }
-                item {
-                    InfoCard {
-                        RefinedNote("先亮屏测试并完成系统授权，再用延时测试检查锁屏发送。若系统提供“始终允许”，请自行选择并完成验证。")
-                        if (testContact == null) RefinedRow("先添加紧急联系人", "启用一位号码完整的联系人后即可测试。", Icons.Outlined.Call, openContacts)
-                        Button(onClick = { showSmsTest = true }, enabled = testContact != null && !testRunning, modifier = Modifier.fillMaxWidth()) { Text("测试求救短信发送") }
-                        TextButton(onClick = { openSystem(graph.reliability.appDetailsIntent()) }) { Text("打开 HelmetGuard 系统权限") }
-                        if (testDelay > 0) {
-                            Text("${testDelay} 秒后提交测试短信，现在可以锁屏。")
-                            TextButton(onClick = { if (testDelay > 0) { testJob?.cancel(); testResult = "已取消本次测试。" } }) { Text("取消测试") }
-                        } else if (testRunning) Text("等待系统提交回执。如有弹窗，请查看系统提示。")
-                        testResult?.let { Text(it) }
-                        RefinedNote("保持锁屏且无需手动点击，收件人收到后才算本次测试通过。")
+
+                if (page == "rescue") {
+                    item {
+                        RefinedGroup(verticalSpacing = 10.dp) {
+                            RefinedRow(
+                                title = "我的求救资料",
+                                detail = "${riderName.ifBlank { "骑手" }} · ${riderPhone.ifBlank { "尚未填写本人回拨电话" }}",
+                                icon = Icons.Outlined.Info,
+                                iconTint = GuardBlue,
+                                valueText = "编辑",
+                                onClick = { editRider = true }
+                            )
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("求救短信预览摘要", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                    Text(
+                                        "【HelmetGuard紧急求救】${riderName.ifBlank { "骑手" }}疑似发生事故…${if (riderPhone.isNotBlank()) " 本人电话：$riderPhone。" else ""}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            RefinedDivider()
+                            RefinedRow(
+                                title = "紧急联系人",
+                                detail = "管理接收求救短信的家人或朋友",
+                                icon = Icons.Outlined.Call,
+                                iconTint = GuardRed,
+                                valueText = "$enabledContacts 位启用",
+                                onClick = openContacts
+                            )
+                        }
+                    }
+
+                    item { RefinedSection("误报取消时间") }
+                    item {
+                        RefinedGroup(verticalSpacing = 10.dp) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("自动求救倒计时", style = MaterialTheme.typography.titleMedium)
+                                StatusPill("${localCountdown.toInt()} 秒", GuardOrange)
+                            }
+                            Slider(
+                                value = localCountdown,
+                                onValueChange = { localCountdown = it },
+                                valueRange = 5f..30f,
+                                steps = 24,
+                                onValueChangeFinished = { scope.launch { graph.preferences.setCountdownSeconds(localCountdown.toInt()) } }
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(10, 15, 20, 30).forEach { preset ->
+                                    FilterChip(
+                                        selected = localCountdown.toInt() == preset,
+                                        onClick = {
+                                            localCountdown = preset.toFloat()
+                                            scope.launch { graph.preferences.setCountdownSeconds(preset) }
+                                        },
+                                        label = { Text("${preset}秒") }
+                                    )
+                                }
+                            }
+                            RefinedNote("检测到冲击后先启动倒计时与警报，未取消时才会定位并发送求救短信。")
+                        }
+                    }
+                }
+
+                if (page == "sms") {
+                    item { RefinedSection("1. 选择求救 SIM 卡") }
+                    item {
+                        RefinedGroup(verticalSpacing = 8.dp) {
+                            if (subscriptions.isEmpty()) {
+                                RefinedNote("未读取到可用 SIM 卡，请检查电话权限与插卡状态。")
+                                OutlinedButton(
+                                    onClick = { requestPermissions { permissionRevision++ } },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("检查电话与短信权限") }
+                            } else {
+                                subscriptions.forEachIndexed { index, (id, name) ->
+                                    if (index > 0) RefinedDivider(indented = true)
+                                    val chosen = selectedSim == id || (selectedSim < 0 && subscriptions.size == 1)
+                                    RefinedRow(
+                                        title = name,
+                                        detail = if (chosen) "当前求救发送卡" else "轻点设为求救发送卡",
+                                        icon = GuardIcons.SimCard,
+                                        iconTint = if (chosen) GuardGreen else GuardBlue,
+                                        onClick = { scope.launch { graph.preferences.setSmsSubscriptionId(id) } },
+                                        trailing = {
+                                            RadioButton(
+                                                selected = chosen,
+                                                onClick = { scope.launch { graph.preferences.setSmsSubscriptionId(id) } }
+                                            )
+                                        }
+                                    )
+                                }
+                                RefinedNote("双卡手机需明确指定 SIM 卡；换卡后请重新确认。")
+                            }
+                        }
+                    }
+
+                    item { RefinedSection("2. 短信确认辅助（按需）") }
+                    item {
+                        RefinedGroup(verticalSpacing = 10.dp) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("短信确认辅助", style = MaterialTheme.typography.titleMedium)
+                                StatusPill(
+                                    if (smsAssistConnected) "辅助已连接" else "辅助未连接",
+                                    if (smsAssistConnected) GuardGreen else GuardOrange
+                                )
+                            }
+                            RefinedNote("若手机每次发短信都弹窗要求手动点“发送”，可开启此无障碍服务自动确认本应用的求救短信。")
+                            OutlinedButton(
+                                onClick = { showSmsAssistConsent = true },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("管理短信确认辅助") }
+                        }
+                    }
+
+                    item { RefinedSection("3. 发送前真机实测", "测试短信标有“无需救援”，可能产生普通短信资费") }
+                    item {
+                        RefinedGroup(verticalSpacing = 10.dp) {
+                            if (testContact == null) {
+                                RefinedRow(
+                                    "先添加紧急联系人",
+                                    "启用一位号码完整的联系人后即可发送测试短信",
+                                    Icons.Outlined.Call,
+                                    iconTint = GuardRed,
+                                    onClick = openContacts
+                                )
+                            } else {
+                                RefinedRow(
+                                    "测试接收人：${testContact.name}",
+                                    "尾号 ${testContact.phone.filter(Char::isDigit).takeLast(4)} · 建议先测亮屏再测锁屏",
+                                    GuardIcons.Sms,
+                                    iconTint = GuardBlue
+                                )
+                            }
+                            Button(
+                                onClick = { showSmsTest = true },
+                                enabled = testContact != null && !testRunning,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) { Text("测试求救短信发送", fontWeight = FontWeight.SemiBold) }
+
+                            if (testDelay > 0 || testRunning || testResult != null) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        if (testDelay > 0) {
+                                            Row(
+                                                Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text("${testDelay} 秒后提交测试短信，请立即锁屏", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                                TextButton(onClick = {
+                                                    if (testDelay > 0) {
+                                                        testJob?.cancel()
+                                                        testResult = "已取消本次测试。"
+                                                    }
+                                                }) { Text("取消测试") }
+                                            }
+                                        } else if (testRunning) {
+                                            Text("正在等待运营商提交回执，请留意系统是否有弹窗…")
+                                        }
+                                        testResult?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                                    }
+                                }
+                            }
+                            TextButton(onClick = { openSystem(graph.reliability.appDetailsIntent()) }) {
+                                Text("打开 HelmetGuard 系统权限设置")
+                            }
+                        }
                     }
                 }
             }
         }
-        item { Spacer(Modifier.height(24.dp)) }
-    }
-
     }
 
     if (showSmsAssistConsent) {
         AlertDialog(
             onDismissRequest = { showSmsAssistConsent = false },
+            shape = RoundedCornerShape(24.dp),
             title = { Text("求救短信确认辅助") },
             text = {
                 Text("开启后，无障碍服务会在 HelmetGuard 提交真实求救短信时读取当前系统确认框，并在识别到本应用的短信提示后点击“发送”。测试短信可单独选择是否使用。屏幕内容只在手机内即时判断，系统权限页可随时关闭。")
@@ -323,19 +648,28 @@ fun SettingsScreen(
         var assistTest by remember { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { showSmsTest = false },
+            shape = RoundedCornerShape(24.dp),
             title = { Text("发送一条测试短信") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("收件人是 ${testContact.name}（尾号 ${testContact.phone.filter(Char::isDigit).takeLast(4)}）。将用求救 SIM 发送一条标有“无需救援”的短信，可能产生普通短信费用。")
                     FilterChip(delayed, { delayed = !delayed }, label = { Text("延时 10 秒，测试锁屏发送") })
                     if (smsAssistConnected) {
                         FilterChip(assistTest, { assistTest = !assistTest }, label = { Text("本次测试使用确认辅助") })
                     }
-                    if (delayed) Text("确认后请留在本页并锁屏。收件人收到前，请勿点系统“发送”。")
+                    if (delayed) {
+                        Text(
+                            "确认后请留在本页并锁屏。收件人收到前，请勿手动点系统“发送”。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             },
             confirmButton = {
-                Button(onClick = { startSmsTest(testContact.phone, if (delayed) 10 else 0, assistTest && smsAssistConnected) }) { Text("确认测试") }
+                Button(onClick = { startSmsTest(testContact.phone, if (delayed) 10 else 0, assistTest && smsAssistConnected) }) {
+                    Text("确认测试")
+                }
             },
             dismissButton = {
                 TextButton(onClick = { showSmsTest = false }) { Text("取消") }
@@ -348,14 +682,32 @@ fun SettingsScreen(
         var phone by remember { mutableStateOf(riderPhone) }
         AlertDialog(
             onDismissRequest = { editRider = false },
+            shape = RoundedCornerShape(24.dp),
             title = { Text("我的求救资料") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(name, { name = it.take(20) }, label = { Text("姓名/称呼") }, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(phone, { phone = it.take(30) }, label = { Text("本人电话（供联系人回拨）") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it.take(20) },
+                        label = { Text("姓名 / 称呼") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = phone,
+                        onValueChange = { phone = it.take(30) },
+                        label = { Text("本人电话（供联系人回拨）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             },
-            confirmButton = { Button(onClick = { scope.launch { graph.preferences.setRider(name, phone) }; editRider = false }) { Text("保存") } },
+            confirmButton = {
+                Button(onClick = {
+                    scope.launch { graph.preferences.setRider(name.trim().ifBlank { "骑手" }, phone.trim()) }
+                    editRider = false
+                }) { Text("保存") }
+            },
             dismissButton = { TextButton(onClick = { editRider = false }) { Text("取消") } }
         )
     }

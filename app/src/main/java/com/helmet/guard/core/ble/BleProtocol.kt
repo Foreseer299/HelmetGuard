@@ -13,7 +13,14 @@ object HelmetProtocol {
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
     const val DEVICE_PREFIX = "HelmetGuard"
+    const val SYSTEM_NAME_PREFIX = "Hel"
     const val DESIRED_MTU = 247
+
+    fun matchesHelmetName(name: String?): Boolean {
+        val cleaned = name?.trim().orEmpty()
+        return cleaned.startsWith(DEVICE_PREFIX, ignoreCase = true) ||
+            cleaned.startsWith(SYSTEM_NAME_PREFIX, ignoreCase = true)
+    }
     const val VERSION: Byte = 0x01
     const val TYPE_TELEMETRY: Byte = 0x01
     const val TYPE_INCIDENT: Byte = 0x02

@@ -5,32 +5,50 @@ import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.SystemClock
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.helmet.guard.AppGraph
 import com.helmet.guard.domain.ConnectionPhase
+import com.helmet.guard.domain.HelmetDevice
 import com.helmet.guard.domain.TelemetrySample
-import com.helmet.guard.ui.connectionPhaseText
 import com.helmet.guard.ui.components.*
+import com.helmet.guard.ui.connectionPhaseText
+import com.helmet.guard.ui.icons.GuardIcons
+import com.helmet.guard.ui.theme.GuardBlue
+import com.helmet.guard.ui.theme.GuardCyan
 import com.helmet.guard.ui.theme.GuardGreen
 import com.helmet.guard.ui.theme.GuardOrange
+import com.helmet.guard.ui.theme.GuardPurple
+import com.helmet.guard.ui.theme.GuardRed
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
-fun DeviceScreen(graph: AppGraph, requestPermissions: (afterResult: () -> Unit) -> Unit, startConnectionService: () -> Unit, associateCompanion: () -> Unit) {
+fun DeviceScreen(
+    graph: AppGraph,
+    requestPermissions: (afterResult: () -> Unit) -> Unit,
+    startConnectionService: () -> Unit,
+    associateCompanion: () -> Unit
+) {
     val connection by graph.ble.state.collectAsState()
     val devices by graph.ble.devices.collectAsState()
     val telemetry by graph.runtime.telemetry.collectAsState()
@@ -42,154 +60,382 @@ fun DeviceScreen(graph: AppGraph, requestPermissions: (afterResult: () -> Unit) 
     val context = LocalContext.current
     val systemRevision = rememberSystemSettingsRevision()
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    LaunchedEffect(connection.phase) { while (true) { now = SystemClock.elapsedRealtime(); delay(1_000) } }
+    LaunchedEffect(connection.phase) {
+        while (true) {
+            now = SystemClock.elapsedRealtime()
+            delay(1_000)
+        }
+    }
+
+    // Automatically attach if the phone OS Bluetooth is already connected to a Hel* helmet.
+    LaunchedEffect(systemRevision, boundAddress) {
+        if (!graph.ble.isExplicitlyDisconnected &&
+            connection.phase in setOf(ConnectionPhase.UNBOUND, ConnectionPhase.DISCONNECTED)
+        ) {
+            graph.ble.findSystemConnectedHelmet(boundAddress)?.let { helmet ->
+                startConnectionService()
+                graph.ble.connect(helmet.address, helmet.name, autoAttachedFromSystem = true)
+            }
+        }
+    }
+
     val currentTelemetry = freshDeviceSample(connection.phase, connection.lastPacketElapsedMs, telemetry, now)
-    val busy = connection.phase in setOf(ConnectionPhase.CONNECTING, ConnectionPhase.NEGOTIATING, ConnectionPhase.DISCOVERING, ConnectionPhase.SUBSCRIBING)
+    val busy = connection.phase in setOf(
+        ConnectionPhase.CONNECTING,
+        ConnectionPhase.NEGOTIATING,
+        ConnectionPhase.DISCOVERING,
+        ConnectionPhase.SUBSCRIBING
+    )
     val scanning = connection.phase == ConnectionPhase.SCANNING
     var showOtherDevices by rememberSaveable { mutableStateOf(false) }
     var showHelp by rememberSaveable { mutableStateOf(false) }
     var showCalibration by remember { mutableStateOf(false) }
     var showForget by remember { mutableStateOf(false) }
-    val compatibleDevices = devices.filter { it.isCompatible }
-    val visibleDevices = if (showOtherDevices) devices else compatibleDevices
+
+    val knownHelmets = remember(systemRevision, connection.phase, now / 3_000) {
+        graph.ble.knownSystemHelmets()
+    }
+    val systemConnected = knownHelmets.firstOrNull()
+    val mergedDevices = remember(devices, knownHelmets) {
+        val extras = knownHelmets.filter { known -> devices.none { it.address.equals(known.address, ignoreCase = true) } }
+        extras + devices
+    }
+    val compatibleDevices = mergedDevices.filter { it.isCompatible }
+    val visibleDevices = if (showOtherDevices) mergedDevices else compatibleDevices
 
     fun scan() {
         requestPermissions {
-            if (graph.ble.hasPermissions()) { startConnectionService(); graph.ble.startScan() }
-            else graph.runtime.postMessage("请先允许附近设备权限，再扫描头盔。")
+            if (graph.ble.hasPermissions()) {
+                startConnectionService()
+                graph.ble.startScan()
+            } else {
+                graph.runtime.postMessage("请先允许附近设备权限，再扫描头盔。")
+            }
         }
     }
+
     LazyColumn(
-        Modifier.statusBarsPadding().padding(horizontal = 20.dp),
-        contentPadding = PaddingValues(top = 20.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+        Modifier.statusBarsPadding().padding(horizontal = 18.dp),
+        contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item { RefinedHeader("我的头盔", "连接、检查与维护，集中在这里") }
+        item { RefinedHeader("我的头盔", "蓝牙连接、传感器状态与硬件维护") }
+
         item {
-            RefinedGroup {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(connection.device?.name ?: boundName ?: "连接你的头盔", style = MaterialTheme.typography.titleLarge)
-                        Text(if (boundAddress == null) "首次使用，请让头盔保持开机" else if (autoStart) "已保存设备，连接就绪后自动开启守护" else "已保存设备，守护由首页手动开启", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            BrandBannerCard {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Box(
+                        Modifier.size(48.dp).background(Color.White.copy(alpha = 0.16f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(GuardIcons.Helmet, null, tint = Color.White, modifier = Modifier.size(26.dp))
                     }
-                    StatusPill(connectionPhaseText(connection.phase), if (connection.isReady) GuardGreen else GuardOrange)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            connection.device?.name ?: systemConnected?.name ?: boundName ?: "智能骑行头盔",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            when {
+                                connection.isReady -> currentTelemetry?.takeIf { it.batteryValid }?.let { "实时数据同步中 · 电量 ${it.batteryPercent}%" }
+                                    ?: "蓝牙服务已连接 · 电量未上报"
+                                busy || scanning -> connection.message
+                                boundAddress != null -> if (autoStart) "已记住设备 · 连接后自动开启守护" else "已记住设备 · 连接后在首页开启守护"
+                                else -> "支持系统蓝牙直连识别（Hel*）或应用内扫描"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.84f)
+                        )
+                    }
+                    StatusPill(
+                        connectionPhaseText(connection.phase),
+                        if (connection.isReady) GuardGreen else GuardOrange,
+                        onHero = true
+                    )
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(connection.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (busy || scanning) LinearProgressIndicator(Modifier.fillMaxWidth())
-                if (connection.isReady) {
-                    Text(currentTelemetry?.takeIf { it.batteryValid }?.let { "头盔电量 ${it.batteryPercent}%" } ?: "电量暂未上报", style = MaterialTheme.typography.labelLarge)
-                } else if (busy) {
-                    OutlinedButton(onClick = { graph.ble.disconnect() }, modifier = Modifier.fillMaxWidth()) { Text("取消连接") }
-                } else if (scanning) {
-                    OutlinedButton(onClick = { graph.ble.stopScan() }, modifier = Modifier.fillMaxWidth()) { Text("停止扫描") }
-                } else if (connection.phase == ConnectionPhase.STALE) {
-                    Button(onClick = { graph.ble.disconnect(); scan() }, modifier = Modifier.fillMaxWidth()) { Text("断开后重新扫描") }
-                } else {
-                    Button(onClick = ::scan, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Outlined.Search, null); Spacer(Modifier.width(8.dp)); Text("扫描附近头盔") }
-                    if (connection.phase == ConnectionPhase.BLUETOOTH_OFF) {
-                        TextButton(onClick = {
-                            requestPermissions {
-                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
-                                    runCatching { context.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
-                                        .onFailure { graph.runtime.postMessage("请在手机系统设置中开启蓝牙。") }
-                                }
+
+                if (busy || scanning) {
+                    LinearProgressIndicator(
+                        Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                        color = Color.White,
+                        trackColor = Color.White.copy(alpha = 0.22f)
+                    )
+                }
+
+                if (!connection.isReady) {
+                    when {
+                        busy -> {
+                            OutlinedButton(
+                                onClick = { graph.ble.disconnect() },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("取消连接") }
+                        }
+                        scanning -> {
+                            Button(
+                                onClick = { graph.ble.stopScan() },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF144299)),
+                                modifier = Modifier.fillMaxWidth().height(46.dp)
+                            ) { Text("停止扫描", fontWeight = FontWeight.Bold) }
+                        }
+                        connection.phase == ConnectionPhase.STALE -> {
+                            Button(
+                                onClick = { graph.ble.disconnect(); scan() },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF144299)),
+                                modifier = Modifier.fillMaxWidth().height(46.dp)
+                            ) { Text("断开后重新扫描", fontWeight = FontWeight.Bold) }
+                        }
+                        else -> {
+                            Button(
+                                onClick = ::scan,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color(0xFF144299)),
+                                modifier = Modifier.fillMaxWidth().height(48.dp)
+                            ) {
+                                Icon(Icons.Outlined.Search, null, modifier = Modifier.size(19.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("扫描附近头盔", fontWeight = FontWeight.Bold)
                             }
-                        }) { Text("开启手机蓝牙") }
+                            if (connection.phase == ConnectionPhase.BLUETOOTH_OFF) {
+                                TextButton(
+                                    onClick = {
+                                        requestPermissions {
+                                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED) {
+                                                runCatching { context.startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
+                                                    .onFailure { graph.runtime.postMessage("请在手机系统设置中开启蓝牙。") }
+                                            }
+                                        }
+                                    },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = Color.White)
+                                ) { Text("开启手机蓝牙 →") }
+                            }
+                        }
                     }
                 }
             }
         }
+
         if (!connection.isReady && !busy) {
-            item { RefinedSection("附近设备", if (scanning) "正在搜索，约 12 秒后自动结束" else "${compatibleDevices.size} 台兼容头盔 · 轻点设备建立连接") }
-            if (visibleDevices.isEmpty()) item {
-                RefinedGroup {
-                    Text(if (scanning) "正在寻找头盔…" else "还没有发现头盔", style = MaterialTheme.typography.titleMedium)
-                    RefinedNote("确认头盔已开机，放在手机附近，然后扫描。头盔正在连接其他手机时，请先断开另一台手机。")
-                }
+            item {
+                RefinedSection(
+                    "附近设备",
+                    if (scanning) "正在搜索，约 12 秒后自动结束"
+                    else "${compatibleDevices.size} 台兼容头盔 · 轻点即可接入"
+                )
             }
-            items(visibleDevices.sortedWith(compareByDescending<com.helmet.guard.domain.HelmetDevice> { it.isCompatible }.thenByDescending { it.rssi ?: -999 }), key = { it.address }) { device ->
-                RefinedGroup {
-                    RefinedRow(device.name, "${if (device.isCompatible) "兼容头盔" else "其他蓝牙设备，协议未确认"} · ${signalLabel(device.rssi)}", Icons.Outlined.Settings,
-                        onClick = if (device.isConnectable) ({
-                            requestPermissions {
-                                if (graph.ble.hasPermissions()) { startConnectionService(); graph.ble.connect(device.address) }
+            if (visibleDevices.isEmpty()) {
+                item {
+                    RefinedEmptyState(
+                        icon = GuardIcons.Bluetooth,
+                        title = if (scanning) "正在搜索附近头盔…" else "尚未发现头盔",
+                        detail = "请确认头盔已开机并靠近手机；若已在手机系统蓝牙连接 Hel* 头盔，授予权限后会自动接入。"
+                    )
+                }
+            } else {
+                items(
+                    visibleDevices.sortedWith(compareByDescending<HelmetDevice> { it.isCompatible }.thenByDescending { it.rssi ?: -999 }),
+                    key = { it.address }
+                ) { device ->
+                    RefinedGroup {
+                        RefinedRow(
+                            title = device.name,
+                            detail = "${if (device.isCompatible) "兼容头盔" else "其他蓝牙设备"} · ${signalLabel(device.rssi)} · ${device.address}",
+                            icon = if (device.isCompatible) GuardIcons.Helmet else GuardIcons.Bluetooth,
+                            iconTint = if (device.isCompatible) GuardBlue else MaterialTheme.colorScheme.outline,
+                            onClick = if (device.isConnectable) ({
+                                requestPermissions {
+                                    if (graph.ble.hasConnectPermission()) {
+                                        startConnectionService()
+                                        graph.ble.connect(device.address, device.name)
+                                    }
+                                }
+                            }) else null,
+                            trailing = {
+                                StatusPill(
+                                    if (device.isConnectable) "连接" else "不可连",
+                                    if (device.isConnectable) GuardBlue else GuardOrange
+                                )
                             }
-                        }) else null,
-                        trailing = { Text(if (device.isConnectable) "连接" else "不可连接", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge) })
-                    Text(device.address, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        )
+                    }
                 }
             }
-            if (devices.any { !it.isCompatible }) item {
-                TextButton(onClick = { showOtherDevices = !showOtherDevices }) { Text(if (showOtherDevices) "只显示兼容头盔" else "显示其他蓝牙设备（${devices.size - compatibleDevices.size}）") }
+            if (mergedDevices.any { !it.isCompatible }) {
+                item {
+                    TextButton(onClick = { showOtherDevices = !showOtherDevices }) {
+                        Text(if (showOtherDevices) "仅显示兼容头盔" else "显示其他蓝牙设备（${mergedDevices.size - compatibleDevices.size}）")
+                    }
+                }
             }
         }
-        item { RefinedSection("连接检查", "只有当前连接的新数据才会显示为正常") }
+
+        item { RefinedSection("硬件与链路健康检查", "仅在实时收到当前帧时判定为正常") }
         item {
-            RefinedGroup {
-                CheckLine("头盔连接", connection.isReady, if (connection.isReady) "协议与数据订阅已完成" else "连接后可检查传感器")
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .4f))
-                CheckLine("运动传感器", currentTelemetry?.imuHealthy == true, if (currentTelemetry == null) "等待新的传感器数据" else if (currentTelemetry.imuHealthy) "正在提供运动数据" else "传感器异常，请检查硬件")
-                CheckLine("传感器校准", currentTelemetry?.calibrated == true, if (currentTelemetry == null) "连接后确认校准状态" else if (currentTelemetry.calibrated) "校准有效" else "请将头盔静置后校准")
-                CheckLine("数据更新", currentTelemetry != null, if (currentTelemetry != null) "持续接收 · 累计疑似丢帧 $loss" else "尚未收到新数据或数据已中断")
-                val locationAvailable = remember(systemRevision) { graph.location.hasForegroundPermission() && graph.location.isLocationEnabled() }
-                CheckLine("事故定位", locationAvailable, if (locationAvailable) "事故发生时获取手机位置" else "请允许定位并开启手机定位开关")
+            RefinedGroup(verticalSpacing = 4.dp) {
+                CheckLine("头盔协议连接", connection.isReady, if (connection.isReady) "GATT 服务与数据通知已就绪" else "接入头盔后自动核验")
+                RefinedDivider()
+                CheckLine(
+                    "运动传感器 (IMU)",
+                    currentTelemetry?.imuHealthy == true,
+                    when {
+                        currentTelemetry == null -> "等待实时传感数据"
+                        currentTelemetry.imuHealthy -> "六轴加速度与陀螺仪工作正常"
+                        else -> "传感器状态异常，请检查硬件"
+                    }
+                )
+                RefinedDivider()
+                CheckLine(
+                    "零偏校准",
+                    currentTelemetry?.calibrated == true,
+                    when {
+                        currentTelemetry == null -> "连接后读取校准标志"
+                        currentTelemetry.calibrated -> "静止基准有效"
+                        else -> "请平放头盔执行校准"
+                    }
+                )
+                RefinedDivider()
+                CheckLine(
+                    "实时帧流",
+                    currentTelemetry != null,
+                    if (currentTelemetry != null) "持续接收 · 累计疑似丢帧 $loss" else "当前无实时帧输入"
+                )
+                RefinedDivider()
+                val locationAvailable = remember(systemRevision) {
+                    graph.location.hasForegroundPermission() && graph.location.isLocationEnabled()
+                }
+                CheckLine("事故定位权限", locationAvailable, if (locationAvailable) "触发求救时可获取手机坐标" else "请授予位置权限并开启系统定位")
             }
         }
-        item { RefinedSection("设备操作") }
+
+        item { RefinedSection("设备维护操作") }
         item {
             RefinedGroup {
                 if (connection.isReady) {
-                    RefinedRow("响铃查找", "让头盔响铃约 5 秒，方便找到它", Icons.Outlined.Notifications, onClick = {
-                        graph.runtime.postMessage(if (graph.ble.findHelmet()) "查找指令已提交，请留意头盔声音。" else "指令未发出，请检查连接。")
-                    })
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .4f))
-                    RefinedRow("校准传感器", "将头盔放稳，修正静止时的传感器偏差", Icons.Outlined.Build, onClick = { showCalibration = true })
+                    RefinedRow(
+                        "响铃查找",
+                        "触发头盔蜂鸣器响铃约 5 秒",
+                        GuardIcons.Speaker,
+                        iconTint = GuardCyan,
+                        onClick = {
+                            graph.runtime.postMessage(
+                                if (graph.ble.findHelmet()) "查找指令已发送，请留意头盔蜂鸣声。" else "指令未发出，请检查蓝牙连接。"
+                            )
+                        }
+                    )
+                    RefinedDivider(indented = true)
+                    RefinedRow(
+                        "校准传感器",
+                        "将头盔静置在平稳桌面，修正零点漂移",
+                        GuardIcons.Gyro,
+                        iconTint = GuardBlue,
+                        onClick = { showCalibration = true }
+                    )
+                    RefinedDivider(indented = true)
                 }
-                RefinedRow("后台连接关联", "交给系统关联头盔，有助于后台连接；仍需完成蓝牙连接", Icons.Outlined.Settings, onClick = associateCompanion)
+                RefinedRow(
+                    "后台连接关联",
+                    "向系统注册配套设备，提升锁屏后台重连稳定性",
+                    GuardIcons.ShieldCheck,
+                    iconTint = GuardPurple,
+                    onClick = associateCompanion
+                )
                 if (connection.isReady || connection.phase == ConnectionPhase.STALE) {
-                    RefinedRow("断开连接", "停止当前蓝牙连接，保留已保存的设备", onClick = { graph.ble.disconnect() })
+                    RefinedDivider(indented = true)
+                    RefinedRow(
+                        "断开当前连接",
+                        "断开蓝牙链路，保留绑定记录",
+                        GuardIcons.Bluetooth,
+                        iconTint = GuardOrange,
+                        onClick = { graph.ble.disconnect() }
+                    )
                 }
-                if (boundAddress != null) RefinedRow("忘记这顶头盔", "清除保存的设备，下次使用时重新扫描连接", onClick = { showForget = true })
+                if (boundAddress != null) {
+                    RefinedDivider(indented = true)
+                    RefinedRow(
+                        "忘记这顶头盔",
+                        "清除保存的设备记录，历史数据不受影响",
+                        Icons.Outlined.Delete,
+                        destructive = true,
+                        onClick = { showForget = true }
+                    )
+                }
             }
         }
+
         item {
-            TextButton(onClick = { showHelp = !showHelp }) { Icon(Icons.Outlined.Info, null); Spacer(Modifier.width(6.dp)); Text(if (showHelp) "收起连接帮助" else "连接遇到问题？") }
-            if (showHelp) RefinedNote("请先确认头盔电源、手机蓝牙和附近设备权限。仍搜不到时，关闭再开启蓝牙并重新扫描。连接存在但数据中断时，请靠近头盔并检查硬件电源。")
+            TextButton(onClick = { showHelp = !showHelp }) {
+                Icon(Icons.Outlined.Info, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (showHelp) "收起连接排障说明" else "连接遇到问题？")
+            }
+            if (showHelp) {
+                RefinedNote("1. 确认头盔电源已开启且未连接其他手机；2. 若已在手机系统蓝牙配对 Hel* 头盔，直接打开本应用即可自动识别；3. 若偶发搜不到，可关闭再打开手机蓝牙后重试。")
+            }
         }
     }
-    if (showCalibration) AlertDialog(
-        onDismissRequest = { showCalibration = false }, title = { Text("静置头盔后开始校准") },
-        text = { Text("将头盔放在平稳表面，保持静止。发出指令后，查看“传感器校准”是否变为有效。") },
-        confirmButton = { TextButton(onClick = {
-            showCalibration = false
-            graph.runtime.postMessage(if (graph.ble.calibrate()) "校准指令已提交，请保持头盔静止。" else "校准未开始，请重新连接头盔。")
-        }) { Text("开始校准") } }, dismissButton = { TextButton(onClick = { showCalibration = false }) { Text("取消") } }
-    )
-    if (showForget) AlertDialog(
-        onDismissRequest = { showForget = false }, title = { Text("忘记这顶头盔？") }, text = { Text("会断开连接并清除已保存的设备。参数记录和事故记录会保留。") },
-        confirmButton = { TextButton(onClick = {
-            showForget = false; graph.ble.disconnect(forgetTarget = true); scope.launch { graph.preferences.clearDevice() }
-        }) { Text("忘记设备") } }, dismissButton = { TextButton(onClick = { showForget = false }) { Text("保留") } }
-    )
+
+    if (showCalibration) {
+        AlertDialog(
+            onDismissRequest = { showCalibration = false },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("静置头盔后开始校准") },
+            text = { Text("请将头盔平放在稳固桌面并保持静止，发出指令后观察“零偏校准”变为正常。") },
+            confirmButton = {
+                Button(onClick = {
+                    showCalibration = false
+                    graph.runtime.postMessage(if (graph.ble.calibrate()) "校准指令已提交，请保持头盔静止。" else "校准未开始，请重新连接头盔。")
+                }) { Text("开始校准") }
+            },
+            dismissButton = { TextButton(onClick = { showCalibration = false }) { Text("取消") } }
+        )
+    }
+
+    if (showForget) {
+        AlertDialog(
+            onDismissRequest = { showForget = false },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("忘记这顶头盔？") },
+            text = { Text("将断开当前蓝牙连接并清除已保存的头盔地址。参数记录与事故记录会完整保留。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showForget = false
+                    graph.ble.disconnect(forgetTarget = true)
+                    scope.launch { graph.preferences.clearDevice() }
+                }) { Text("忘记设备", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { showForget = false }) { Text("保留") } }
+        )
+    }
 }
 
 /** Prevents a disconnected helmet's cached readings from appearing as a current health check. */
 internal fun freshDeviceSample(phase: ConnectionPhase, lastPacketElapsedMs: Long, sample: TelemetrySample?, now: Long): TelemetrySample? =
-    sample?.takeIf { phase == ConnectionPhase.READY && lastPacketElapsedMs > 0 &&
-        now - lastPacketElapsedMs in 0..5_000 && now - it.receivedElapsedMs in 0..5_000 &&
-        kotlin.math.abs(lastPacketElapsedMs - it.receivedElapsedMs) <= 1_000 }
+    sample?.takeIf {
+        phase == ConnectionPhase.READY && lastPacketElapsedMs > 0 &&
+            now - lastPacketElapsedMs in 0..5_000 && now - it.receivedElapsedMs in 0..5_000 &&
+            kotlin.math.abs(lastPacketElapsedMs - it.receivedElapsedMs) <= 1_000
+    }
 
 @Composable
 private fun CheckLine(title: String, passed: Boolean, detail: String) {
-    RefinedRow(title, detail, trailing = {
-        Text(if (passed) "正常" else "待检查", style = MaterialTheme.typography.labelMedium, color = if (passed) GuardGreen else GuardOrange)
-    })
+    RefinedRow(
+        title = title,
+        detail = detail,
+        trailing = {
+            StatusPill(if (passed) "正常" else "待检查", if (passed) GuardGreen else GuardOrange)
+        }
+    )
 }
+
 private fun signalLabel(rssi: Int?): String = when {
-    rssi == null -> "信号待确认"
+    rssi == null -> "已配对"
     rssi >= -55 -> "信号强"
     rssi >= -70 -> "信号良好"
-    rssi >= -85 -> "信号较弱"
-    else -> "信号很弱，请靠近"
+    rssi >= -85 -> "信号一般"
+    else -> "信号较弱"
 }

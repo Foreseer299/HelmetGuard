@@ -214,7 +214,12 @@ class HelmetGuardService : Service() {
     }
 
     private fun enterForeground(includeLocation: Boolean): Boolean {
-        val notification = GuardNotifications.monitoring(this, graph.ble.state.value, graph.recorder.state.value.isRecording, false)
+        val notification = GuardNotifications.monitoring(
+            this,
+            graph.ble.state.value,
+            graph.recorder.state.value.isRecording,
+            includeLocation
+        )
         val result = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
