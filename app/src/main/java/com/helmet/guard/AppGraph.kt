@@ -19,6 +19,10 @@ import com.helmet.guard.data.recording.TelemetryRecorder
 import com.helmet.guard.domain.DetectorSnapshot
 import com.helmet.guard.domain.TelemetrySample
 import com.helmet.guard.service.IncidentCoordinator
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -56,6 +60,19 @@ class AppGraph(context: Context) {
         val connection = ble.state.value
         val cap = ble.audioCapabilities.value
         org.json.JSONObject().apply {
+            put("monitoringEnabled", preferences.monitoringEnabled.first())
+            put("autoStartOnConnect", preferences.autoStartOnConnect.first())
+            put("packetLoss", ble.packetLoss.value)
+            put("lastPacketAgeMs", if (connection.lastPacketElapsedMs > 0) android.os.SystemClock.elapsedRealtime() - connection.lastPacketElapsedMs else org.json.JSONObject.NULL)
+            put("detectorStage", runtime.detector.value.stage.name)
+            put("detectorConfidence", runtime.detector.value.confidence)
+            put("detectorLabel", runtime.detector.value.label)
+            put("detectorRejection", runtime.detector.value.lastRejection?.name)
+            runtime.telemetry.value?.let { sample ->
+                put("sampleAgeMs", android.os.SystemClock.elapsedRealtime() - sample.receivedElapsedMs)
+                put("imuHealthy", sample.imuHealthy); put("calibrated", sample.calibrated)
+                put("accelerationG", sample.accelerationG); put("angularSpeedDps", sample.angularSpeedDps)
+            }
             put("phase", connection.phase.name); put("mtu", connection.mtu)
             put("decoderSupported", cap?.decoderSupported); put("outputReady", cap?.outputReady)
             put("codec", cap?.codec); put("sampleRateHz", cap?.sampleRateHz)
@@ -91,4 +108,22 @@ class AppGraph(context: Context) {
     val reliability = DeviceReliabilityCenter(appContext)
     val runtime = RuntimeStore()
     val incidents = IncidentCoordinator(appContext, database, preferences, location, sms)
+    private val diagnosticScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    init {
+        diagnosticScope.launch {
+            ble.state.map { it.phase }.distinctUntilChanged().collect { phase ->
+                diagnostics.log("app", "ble", "connection", phase.name)
+            }
+        }
+        diagnosticScope.launch {
+            preferences.monitoringEnabled.distinctUntilChanged().collect { enabled ->
+                diagnostics.log("app", "guard", "monitoring", if (enabled) "ENABLED" else "DISABLED")
+            }
+        }
+        diagnosticScope.launch {
+            preferences.autoStartOnConnect.distinctUntilChanged().collect { enabled ->
+                diagnostics.log("app", "guard", "auto_start_preference", if (enabled) "ENABLED" else "DISABLED")
+            }
+        }
+    }
 }

@@ -31,7 +31,7 @@ class HelmetGuardApp : Application() {
         }
         GuardNotifications.createChannels(this)
         cleanupStaleSensitiveFiles()
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { graph.diagnostics.prune() }
+        graph.diagnostics.log("app", "app", "lifecycle", "PROCESS_STARTED", metrics = mapOf("version" to BuildConfig.VERSION_NAME))
         graph.incidents.restorePending()
     }
 

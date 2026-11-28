@@ -30,12 +30,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
-fun DeviceScreen(graph: AppGraph, requestPermissions: (afterResult: () -> Unit) -> Unit, startMonitoring: () -> Unit, associateCompanion: () -> Unit) {
+fun DeviceScreen(graph: AppGraph, requestPermissions: (afterResult: () -> Unit) -> Unit, startConnectionService: () -> Unit, associateCompanion: () -> Unit) {
     val connection by graph.ble.state.collectAsState()
     val devices by graph.ble.devices.collectAsState()
     val telemetry by graph.runtime.telemetry.collectAsState()
     val loss by graph.ble.packetLoss.collectAsState()
     val boundAddress by graph.preferences.boundAddress.collectAsState(initial = null)
+    val autoStart by graph.preferences.autoStartOnConnect.collectAsState(initial = false)
     val boundName by graph.preferences.boundName.collectAsState(initial = null)
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -54,7 +55,7 @@ fun DeviceScreen(graph: AppGraph, requestPermissions: (afterResult: () -> Unit) 
 
     fun scan() {
         requestPermissions {
-            if (graph.ble.hasPermissions()) { startMonitoring(); graph.ble.startScan() }
+            if (graph.ble.hasPermissions()) { startConnectionService(); graph.ble.startScan() }
             else graph.runtime.postMessage("请先允许附近设备权限，再扫描头盔。")
         }
     }
@@ -69,7 +70,7 @@ fun DeviceScreen(graph: AppGraph, requestPermissions: (afterResult: () -> Unit) 
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(connection.device?.name ?: boundName ?: "连接你的头盔", style = MaterialTheme.typography.titleLarge)
-                        Text(if (boundAddress == null) "首次使用，请让头盔保持开机" else "已保存设备，连接后自动恢复守护", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(if (boundAddress == null) "首次使用，请让头盔保持开机" else if (autoStart) "已保存设备，连接就绪后自动开启守护" else "已保存设备，守护由首页手动开启", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     StatusPill(connectionPhaseText(connection.phase), if (connection.isReady) GuardGreen else GuardOrange)
                 }
@@ -112,7 +113,7 @@ fun DeviceScreen(graph: AppGraph, requestPermissions: (afterResult: () -> Unit) 
                     RefinedRow(device.name, "${if (device.isCompatible) "兼容头盔" else "其他蓝牙设备，协议未确认"} · ${signalLabel(device.rssi)}", Icons.Outlined.Settings,
                         onClick = if (device.isConnectable) ({
                             requestPermissions {
-                                if (graph.ble.hasPermissions()) { startMonitoring(); graph.ble.connect(device.address) }
+                                if (graph.ble.hasPermissions()) { startConnectionService(); graph.ble.connect(device.address) }
                             }
                         }) else null,
                         trailing = { Text(if (device.isConnectable) "连接" else "不可连接", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge) })

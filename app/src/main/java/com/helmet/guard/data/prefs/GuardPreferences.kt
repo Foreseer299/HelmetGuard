@@ -16,6 +16,7 @@ private val Context.guardDataStore by preferencesDataStore("guard_preferences_v2
 
 class GuardPreferences(private val context: Context) {
     private object Keys {
+        val autoStartOnConnect = booleanPreferencesKey("auto_start_on_connect")
         val monitoring = booleanPreferencesKey("monitoring_enabled")
         val boundAddress = stringPreferencesKey("bound_address")
         val boundName = stringPreferencesKey("bound_name")
@@ -46,6 +47,7 @@ class GuardPreferences(private val context: Context) {
         val mutedAnnouncementEvents = stringSetPreferencesKey("muted_announcement_events")
     }
 
+    val autoStartOnConnect: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.autoStartOnConnect] ?: false }
     val monitoringEnabled: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.monitoring] ?: false }
     val boundAddress: Flow<String?> = context.guardDataStore.data.map { it[Keys.boundAddress] }
     val boundName: Flow<String?> = context.guardDataStore.data.map { it[Keys.boundName] }
@@ -75,6 +77,7 @@ class GuardPreferences(private val context: Context) {
     val hideVerificationCodes: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.hideVerificationCodes] ?: true }
     val mutedAnnouncementEvents: Flow<Set<String>> = context.guardDataStore.data.map { it[Keys.mutedAnnouncementEvents] ?: emptySet() }
 
+    suspend fun setAutoStartOnConnect(value: Boolean) = context.guardDataStore.edit { it[Keys.autoStartOnConnect] = value }
     suspend fun setMonitoringEnabled(value: Boolean) = context.guardDataStore.edit { it[Keys.monitoring] = value }
     suspend fun setCountdownSeconds(value: Int) = context.guardDataStore.edit { it[Keys.countdown] = value.coerceIn(5, 30) }
     suspend fun setSimulationEnabled(value: Boolean) = context.guardDataStore.edit { it[Keys.simulation] = value }

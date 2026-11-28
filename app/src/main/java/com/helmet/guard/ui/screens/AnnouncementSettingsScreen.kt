@@ -320,7 +320,6 @@ private fun AnnouncementDiagnostics(graph: AppGraph) {
     val connected by HelmetNotificationListener.connected.collectAsState()
     val running by AnnouncementService.running.collectAsState()
     val ble by graph.ble.state.collectAsState()
-    var exporting by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
         RefinedGroup {
             RefinedRow("通讯服务", if (running) "运行中" else "未运行")
@@ -336,20 +335,7 @@ private fun AnnouncementDiagnostics(graph: AppGraph) {
             recent?.takeIf { it.announcement == null }?.let { RefinedNote("诊断代码：${it.reasonCode}") }
         }
         RefinedNote("出现漏报时先复现一次，再导出日志。默认不包含通知正文、姓名、完整号码或音频。")
-        OutlinedButton(onClick = {
-            scope.launch {
-                exporting = true
-                try {
-                    val file = graph.diagnosticExporter.export()
-                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                        type = "application/zip"; putExtra(Intent.EXTRA_STREAM, uri); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }, "导出 HelmetGuard 诊断"))
-                } catch (cancelled: CancellationException) { throw cancelled }
-                  catch (_: Exception) { graph.runtime.postMessage("诊断导出失败，请检查剩余空间或分享应用") }
-                finally { exporting = false }
-            }
-        }, enabled = !exporting, modifier = Modifier.fillMaxWidth()) { Text(if (exporting) "正在整理日志…" else "导出脱敏诊断 ZIP") }
+        com.helmet.guard.ui.components.DiagnosticExportButton(graph)
     }
 }
 

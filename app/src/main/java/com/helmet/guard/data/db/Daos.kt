@@ -115,6 +115,12 @@ interface LogDao {
     fun observeRecent(limit: Int = 300): Flow<List<SystemLogEntity>>
     @Query("SELECT * FROM system_logs ORDER BY timestampMs ASC LIMIT :limit")
     suspend fun recentForExport(limit: Int = 3000): List<SystemLogEntity>
+    @Query("SELECT * FROM system_logs WHERE id > :afterId AND id <= :throughId ORDER BY id ASC LIMIT :limit")
+    suspend fun sinceExport(afterId: Long, throughId: Long, limit: Int = 500): List<SystemLogEntity>
+    @Query("SELECT COALESCE(MAX(id), 0) FROM system_logs")
+    suspend fun latestId(): Long
+    @Query("SELECT COUNT(*) FROM system_logs WHERE id > :afterId AND id <= :throughId")
+    suspend fun exportCount(afterId: Long, throughId: Long): Int
     @Query("DELETE FROM system_logs WHERE timestampMs < :cutoffMs")
     suspend fun deleteOlderThan(cutoffMs: Long)
     @Query("DELETE FROM system_logs WHERE id NOT IN (SELECT id FROM system_logs ORDER BY timestampMs DESC LIMIT :keep)")

@@ -65,6 +65,34 @@ class AdvancedAccidentDetectorTest {
         assertEquals(RejectionReason.STALE_DATA, detector.currentSnapshot().lastRejection)
     }
 
+    @Test fun `unhealthy and uncalibrated frames explain zero confidence`() {
+        val detector = AdvancedAccidentDetector()
+        val unhealthy = detector.process(sample(0, az = 7f).copy(imuHealthy = false))
+        assertEquals("传感器异常，暂停检测", unhealthy.snapshot.label)
+        assertEquals(0f, unhealthy.snapshot.confidence)
+        val uncalibrated = detector.process(sample(1, az = 7f).copy(calibrated = false))
+        assertEquals("等待传感器校准", uncalibrated.snapshot.label)
+        assertNull(uncalibrated.incident)
+    }
+
+    @Test fun `invalid imu aborts observation instead of confirming crash`() {
+        val detector = AdvancedAccidentDetector()
+        detector.process(sample(0, az = 7f, gx = 500f))
+        assertEquals(DetectorStage.OBSERVING, detector.currentSnapshot().stage)
+        val result = detector.process(sample(1).copy(calibrated = false))
+        assertEquals(DetectorStage.IDLE, result.snapshot.stage)
+        assertNull(result.incident)
+        assertEquals(0f, result.snapshot.confidence)
+    }
+
+    @Test fun `score rises only after impact not ordinary motion`() {
+        val detector = AdvancedAccidentDetector()
+        assertEquals(0f, detector.process(sample(0, gy = 100f)).snapshot.confidence)
+        val result = detector.process(sample(1, az = 7f, gx = 500f))
+        org.junit.Assert.assertTrue(result.snapshot.confidence > 0f)
+        assertNull(result.incident)
+    }
+
     private fun sample(
         index: Int,
         ax: Float = 0f,

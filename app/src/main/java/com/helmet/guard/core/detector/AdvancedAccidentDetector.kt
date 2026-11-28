@@ -62,6 +62,11 @@ class AdvancedAccidentDetector(
         }
         lastElapsedMs = now
 
+        if (!sample.imuHealthy || !sample.calibrated) {
+            reset()
+            snapshot = snapshot.copy(label = if (!sample.imuHealthy) "传感器异常，暂停检测" else "等待传感器校准")
+            return DetectorResult(snapshot)
+        }
         val result = when (stage) {
             DetectorStage.IDLE -> processIdle(sample)
             DetectorStage.CANDIDATE, DetectorStage.OBSERVING -> processObservation(sample)
@@ -96,7 +101,11 @@ class AdvancedAccidentDetector(
 
     private fun processIdle(sample: TelemetrySample): DetectorResult {
         if (!sample.imuHealthy || !sample.calibrated || sample.accelerationG < config.impactThresholdG) {
-            snapshot = snapshot.copy(stage = DetectorStage.IDLE, confidence = 0f, label = "正常监测")
+            snapshot = snapshot.copy(stage = DetectorStage.IDLE, confidence = 0f, label = when {
+                !sample.imuHealthy -> "传感器异常，暂停检测"
+                !sample.calibrated -> "等待传感器校准"
+                else -> "正常监测"
+            })
             return DetectorResult(snapshot)
         }
 

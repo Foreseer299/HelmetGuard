@@ -88,7 +88,7 @@ fun GuardApp(
             composable("home") {
                 HomeScreen(graph, requestCorePermissions, startMonitoring, stopMonitoring, { navController.navigate("telemetry") }, { navController.navigate("contacts") }, runServiceAction)
             }
-            composable("device") { DeviceScreen(graph, requestCorePermissions, startMonitoring, associateCompanion) }
+            composable("device") { DeviceScreen(graph, requestCorePermissions, { runServiceAction(com.helmet.guard.service.HelmetGuardService.ACTION_CONNECT_ONLY, {}) }, associateCompanion) }
             composable("telemetry") { TelemetryScreen(graph, startMonitoring, runServiceAction) }
             composable("history") { HistoryScreen(graph) }
             composable("settings") {

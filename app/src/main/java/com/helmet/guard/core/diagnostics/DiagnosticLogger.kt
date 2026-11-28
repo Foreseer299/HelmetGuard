@@ -25,10 +25,8 @@ class DiagnosticLogger(private val dao: LogDao) {
     private val writes = Channel<suspend () -> Unit>(1024)
     init {
         scope.launch {
-            var count = 0
             for (write in writes) {
                 runCatching { write() }
-                if (++count % 128 == 0) runCatching { prune() }
             }
         }
     }
@@ -61,11 +59,6 @@ class DiagnosticLogger(private val dao: LogDao) {
         writes.trySend { dao.insert(entity) }
     }
 
-    suspend fun prune(nowMs: Long = System.currentTimeMillis()) = withContext(Dispatchers.IO) {
-        dao.deleteOlderThan(nowMs - 7L * 24 * 60 * 60 * 1_000)
-        dao.trimToNewest(3_000)
-    }
-
     private fun token(value: String): String = value.take(160).replace(Regex("[^A-Za-z0-9_.:@/+ -]"), "_")
 
     companion object {
@@ -73,23 +66,45 @@ class DiagnosticLogger(private val dao: LogDao) {
     }
 }
 
-class DiagnosticExporter(private val context: Context, private val dao: LogDao, private val logger: DiagnosticLogger, private val snapshot: () -> String) {
+class DiagnosticExporter(private val context: Context, private val dao: LogDao, private val logger: DiagnosticLogger, private val snapshot: suspend () -> String) {
+    private val cursor = context.getSharedPreferences("diagnostic_exports", Context.MODE_PRIVATE)
+
+    /** Advance only after the system document destination was written and closed successfully. */
+    suspend fun markSaved(file: File) = withContext(Dispatchers.IO) {
+        val endId = java.util.zip.ZipFile(file).use { zip ->
+            org.json.JSONObject(zip.getInputStream(zip.getEntry("diagnostic-manifest.json")).bufferedReader().readText()).getLong("throughId")
+        }
+        synchronized(cursor) {
+            val next = maxOf(cursor.getLong("last_saved_id", 0), endId)
+            check(cursor.edit().putLong("last_saved_id", next).commit()) { "Cannot save export cursor" }
+        }
+    }
+
     suspend fun export(): File = withContext(Dispatchers.IO) {
         val outputDir = File(context.cacheDir, "exports").apply { mkdirs() }
-        outputDir.listFiles()?.filter { it.name.startsWith("helmetguard-diagnostics-") }?.forEach { it.delete() }
-        val output = File(outputDir, "helmetguard-diagnostics-${System.currentTimeMillis()}.zip")
+        val output = File(outputDir, "helmetguard-diagnostics-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(8)}.zip")
         logger.flush()
-        val rows = dao.recentForExport()
+        val afterId = cursor.getLong("last_saved_id", 0)
+        val throughId = maxOf(afterId, dao.latestId())
+        val count = dao.exportCount(afterId, throughId)
         ZipOutputStream(FileOutputStream(output)).use { zip ->
-            zip.putText("diagnostic-manifest.json", """{"schema":1,"redacted":true,"containsNotificationBody":false,"containsAudio":false}""")
+            zip.putText("diagnostic-manifest.json", """{"schema":2,"redacted":true,"containsNotificationBody":false,"containsAudio":false,"afterId":$afterId,"throughId":$throughId,"eventCount":$count}""")
             zip.putText(
                 "versions.json",
                 """{"appVersion":"${BuildConfig.VERSION_NAME}","versionCode":${BuildConfig.VERSION_CODE},"sdk":${Build.VERSION.SDK_INT},"manufacturer":"${safe(Build.MANUFACTURER)}","model":"${safe(Build.MODEL)}"}"""
             )
-            val events = rows.joinToString("\n") { row ->
-                """{"timeMs":${row.timestampMs},"level":"${safe(row.level)}","component":"${safe(row.category)}","data":"${safe(row.message)}"}"""
+            zip.putNextEntry(ZipEntry("events.ndjson"))
+            var pageAfter = afterId
+            while (pageAfter < throughId) {
+                val rows = dao.sinceExport(pageAfter, throughId)
+                if (rows.isEmpty()) break
+                rows.forEach { row ->
+                    val line = """{"id":${row.id},"timeMs":${row.timestampMs},"level":"${safe(row.level)}","component":"${safe(row.category)}","data":"${safe(row.message)}"}"""
+                    zip.write((line + "\n").toByteArray(Charsets.UTF_8))
+                }
+                pageAfter = rows.last().id
             }
-            zip.putText("events.ndjson", events)
+            zip.closeEntry()
             zip.putText("ble-firmware-status.json", snapshot())
             val crash = File(context.filesDir, "last-crash-redacted.txt")
             if (crash.exists()) zip.putText("crash/last-crash.txt", crash.readText().take(64_000))

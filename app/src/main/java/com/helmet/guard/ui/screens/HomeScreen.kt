@@ -122,7 +122,7 @@ fun HomeScreen(
                             Text(
                                 when {
                                     emergency.stage in setOf(EmergencyStage.COUNTDOWN, EmergencyStage.LOCATING, EmergencyStage.SENDING) -> "正在处理紧急事件"
-                                    connection.phase == ConnectionPhase.READY -> "头盔在线 · 安全监测中"
+                                    connection.phase == ConnectionPhase.READY -> if (monitoring) "头盔在线 · 安全监测中" else "头盔在线 · 守护未开启"
                                     monitoring -> "守护服务运行中"
                                     else -> "启动守护后连接头盔"
                                 }, color = Color.White, fontWeight = FontWeight.Bold

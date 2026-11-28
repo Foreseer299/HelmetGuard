@@ -52,6 +52,7 @@ import com.helmet.guard.ui.components.RefinedHeader
 import com.helmet.guard.ui.components.RefinedSubpageHeader
 import com.helmet.guard.ui.components.RefinedRow
 import com.helmet.guard.ui.components.RefinedNote
+import com.helmet.guard.ui.components.DiagnosticExportButton
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.helmet.guard.ui.components.RefinedSection as SectionTitle
@@ -73,6 +74,7 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val autoStart by graph.preferences.autoStartOnConnect.collectAsState(initial = false)
     val contactsFlow = remember(graph) { graph.database.contacts().observeAll() }
     val contacts by contactsFlow.collectAsState(initial = emptyList())
     val selectedSim by graph.preferences.smsSubscriptionId.collectAsState(initial = -1)
@@ -168,11 +170,28 @@ fun SettingsScreen(
                     RefinedRow("求救资料与倒计时", "$riderName · ${countdown} 秒后自动求救", Icons.Outlined.Info, { page = "rescue" })
                 }
             }
+            item { SectionTitle("守护启动方式") }
+            item {
+                InfoCard {
+                    RefinedRow("连接后自动开启守护", if (autoStart) "头盔连接就绪时开启；首页仍可结束本次守护" else "扫描和连接只连接设备，由首页开启守护", trailing = {
+                        Switch(autoStart, { value -> scope.launch { graph.preferences.setAutoStartOnConnect(value) } })
+                    })
+                    RefinedNote("默认关闭。修改后从下次连接就绪时生效，不影响通讯提醒的独立开关。")
+                }
+            }
             item { SectionTitle("日常使用") }
             item {
                 InfoCard {
                     RefinedRow("通讯与语音", "短信、来电、接单提醒与离线音色", Icons.Outlined.Notifications, openAnnouncements)
                     RefinedRow("权限与后台运行", "检查授权，减少锁屏后服务中断", Icons.Outlined.Lock, { page = "permissions" })
+                }
+            }
+            item { SectionTitle("帮助与诊断") }
+            item {
+                InfoCard {
+                    Text("导出诊断日志", style = MaterialTheme.typography.titleMedium)
+                    RefinedNote("自动保存运行日志；导出上次成功保存之后的全部记录。取消或保存失败不会跳过日志。不包含通知正文、联系人号码或音频。")
+                    DiagnosticExportButton(graph)
                 }
             }
             item { RefinedNote("HelmetGuard ${BuildConfig.VERSION_NAME} · 每一次出发，都有回应") }
