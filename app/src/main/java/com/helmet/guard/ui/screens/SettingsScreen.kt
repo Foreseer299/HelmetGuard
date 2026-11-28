@@ -115,11 +115,15 @@ fun SettingsScreen(
         }
     }
 
-    val guide = graph.reliability.guide()
-    val enabledContacts = contacts.count { it.enabled }
-    val simReady = subscriptions.any { it.first == selectedSim } || (selectedSim < 0 && subscriptions.size == 1)
-    val checks = graph.reliability.checks(enabledContacts, simReady, oemConfirmed)
-    val passedChecks = checks.count { it.passed }
+    val guide = remember(graph) { graph.reliability.guide() }
+    val enabledContacts = remember(contacts) { contacts.count { it.enabled } }
+    val simReady = remember(subscriptions, selectedSim) {
+        subscriptions.any { it.first == selectedSim } || (selectedSim < 0 && subscriptions.size == 1)
+    }
+    val checks = remember(systemRevision, permissionRevision, enabledContacts, simReady, oemConfirmed) {
+        graph.reliability.checks(enabledContacts, simReady, oemConfirmed)
+    }
+    val passedChecks = remember(checks) { checks.count { it.passed } }
     val allPassed = passedChecks == checks.size
 
     var localCountdown by remember(countdown) { mutableFloatStateOf(countdown.toFloat()) }

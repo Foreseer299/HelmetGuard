@@ -58,8 +58,8 @@ fun HistoryScreen(graph: AppGraph) {
     var exportBusy by remember { mutableStateOf(false) }
     var samplesLoading by remember { mutableStateOf(false) }
     var samplesError by remember { mutableStateOf(false) }
-    val visibleSessions = sessions.filter { includeSimulations || !it.isSimulation }
-    val visibleAccidents = accidents.filter { includeSimulations || !it.isSimulation }
+    val visibleSessions = remember(sessions, includeSimulations) { sessions.filter { includeSimulations || !it.isSimulation } }
+    val visibleAccidents = remember(accidents, includeSimulations) { accidents.filter { includeSimulations || !it.isSimulation } }
     var sessionSamples by remember { mutableStateOf<List<TelemetrySampleEntity>>(emptyList()) }
     var selectedAccidentId by remember { mutableStateOf<Long?>(null) }
     val scope = rememberCoroutineScope()
@@ -125,9 +125,8 @@ fun HistoryScreen(graph: AppGraph) {
             } else {
                 items(visibleSessions, key = { it.id }) { session ->
                     RefinedGroup(
-                        Modifier.testTag("session-${session.id}")
-                            .clip(RoundedCornerShape(22.dp))
-                            .clickable { selectedSessionId = session.id },
+                        modifier = Modifier.testTag("session-${session.id}"),
+                        onClick = { selectedSessionId = session.id },
                         verticalSpacing = 8.dp
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -200,7 +199,7 @@ fun HistoryScreen(graph: AppGraph) {
                 items(visibleAccidents, key = { it.eventId }) { accident ->
                     val accent = stageColor(accident.stage)
                     RefinedGroup(
-                        Modifier.clip(RoundedCornerShape(22.dp)).clickable { selectedAccidentId = accident.eventId },
+                        onClick = { selectedAccidentId = accident.eventId },
                         verticalSpacing = 8.dp
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -418,7 +417,8 @@ private fun FeatureLine(label: String, value: String) {
     }
 }
 
-private fun formatTime(ms: Long): String = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date(ms))
+private val timeFormatter = ThreadLocal.withInitial { SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA) }
+private fun formatTime(ms: Long): String = timeFormatter.get()!!.format(Date(ms))
 private fun duration(session: RecordingSession): String = session.endedAtMs?.let { "${((it - session.startedAtMs) / 1_000).coerceAtLeast(0)} 秒" } ?: "进行中"
 private fun channelText(session: RecordingSession): String = buildList {
     if (session.channels.acceleration) add("加速度")

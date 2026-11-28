@@ -90,12 +90,28 @@ class HelmetBleClient(private val context: Context) {
     private var operationTimeout: Job? = null
 
     private val incompatibleAddresses = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val failedAutoAttachAddresses = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    @Volatile private var currentAttemptAutoAttached = false
     val isExplicitlyDisconnected: Boolean get() = explicitDisconnect
 
     init {
         scope.launch {
             while (isActive) {
-                delay(1_000)
+                delay(1_500)
+                if (!isBluetoothEnabled()) {
+                    if (gatt != null) disconnect()
+                    if (_devices.value.isNotEmpty()) _devices.value = emptyList()
+                    if (_state.value.phase != ConnectionPhase.BLUETOOTH_OFF) {
+                        _state.value = _state.value.copy(phase = ConnectionPhase.BLUETOOTH_OFF, message = "手机蓝牙未开启")
+                    }
+                    continue
+                }
+                if (_state.value.phase == ConnectionPhase.BLUETOOTH_OFF) {
+                    _state.value = _state.value.copy(
+                        phase = if (targetAddress == null) ConnectionPhase.UNBOUND else ConnectionPhase.DISCONNECTED,
+                        message = if (targetAddress == null) "未绑定头盔" else "已断开"
+                    )
+                }
                 if (gatt != null && !hasConnectPermission()) {
                     disconnect()
                     _state.value = _state.value.copy(phase = ConnectionPhase.PERMISSION_REQUIRED, message = "蓝牙权限已被关闭，请重新授权后连接")
@@ -117,6 +133,8 @@ class HelmetBleClient(private val context: Context) {
         }
     }
 
+    fun isBluetoothEnabled(): Boolean = runCatching { adapter?.isEnabled == true }.getOrDefault(false)
+
     fun hasConnectPermission(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
     } else true
@@ -128,33 +146,27 @@ class HelmetBleClient(private val context: Context) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
     }
 
+    /** Only returns a Hel* / bound helmet that Android reports as actively connected RIGHT NOW (never offline pairing history). */
     @SuppressLint("MissingPermission")
-    fun findSystemConnectedHelmet(preferredAddress: String? = targetAddress, includeBondedFallback: Boolean = false): HelmetDevice? {
-        if (!hasConnectPermission()) return null
-        val btAdapter = adapter?.takeIf { runCatching { it.isEnabled }.getOrDefault(false) } ?: return null
+    fun findSystemConnectedHelmet(preferredAddress: String? = targetAddress): HelmetDevice? {
+        if (!hasConnectPermission() || !isBluetoothEnabled()) return null
+        val btAdapter = adapter ?: return null
         val gattDevices = runCatching { manager?.getConnectedDevices(BluetoothProfile.GATT).orEmpty() }.getOrDefault(emptyList())
-        val bonded = runCatching { btAdapter.bondedDevices.orEmpty().toList() }.getOrDefault(emptyList())
-        val bondedConnected = bonded.filter { it.isSystemConnectedOrNull() == true }
+        val bondedConnected = runCatching {
+            btAdapter.bondedDevices.orEmpty().filter { it.isSystemConnectedOrNull() == true }
+        }.getOrDefault(emptyList())
+        val activeAddresses = (gattDevices + bondedConnected).map { it.address }.toSet()
+        // If a previously failed device actually disconnects in OS, allow re-detecting when it reconnects later.
+        failedAutoAttachAddresses.retainAll(activeAddresses)
         val activeCandidates = (gattDevices + bondedConnected)
             .distinctBy { it.address }
             .filter { runCatching { it.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN) != BluetoothDevice.DEVICE_TYPE_CLASSIC }
-            .filterNot { it.address in incompatibleAddresses }
-        val matchedActive = activeCandidates.firstOrNull {
+            .filterNot { it.address in incompatibleAddresses || it.address in failedAutoAttachAddresses }
+        val matched = activeCandidates.firstOrNull {
             !preferredAddress.isNullOrBlank() && it.address.equals(preferredAddress, ignoreCase = true)
         } ?: activeCandidates.firstOrNull {
             HelmetProtocol.matchesHelmetName(runCatching { it.name }.getOrNull())
-        }
-        val matched = matchedActive ?: if (includeBondedFallback) {
-            val fallbackPool = bonded
-                .filter { runCatching { it.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN) != BluetoothDevice.DEVICE_TYPE_CLASSIC }
-                .filterNot { it.address in incompatibleAddresses }
-            fallbackPool.firstOrNull {
-                !preferredAddress.isNullOrBlank() && it.address.equals(preferredAddress, ignoreCase = true)
-            } ?: fallbackPool.firstOrNull {
-                HelmetProtocol.matchesHelmetName(runCatching { it.name }.getOrNull())
-            }
-        } else null
-        if (matched == null) return null
+        } ?: return null
         val name = runCatching { matched.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: HelmetProtocol.DEVICE_PREFIX
         return HelmetDevice(
             name = name,
@@ -165,28 +177,31 @@ class HelmetBleClient(private val context: Context) {
         )
     }
 
+    /** Returns only actively system-connected Hel* devices when Bluetooth is ON (never offline paired history). */
     @SuppressLint("MissingPermission")
-    fun knownSystemHelmets(): List<HelmetDevice> {
-        if (!hasConnectPermission()) return emptyList()
-        val btAdapter = adapter?.takeIf { runCatching { it.isEnabled }.getOrDefault(false) } ?: return emptyList()
-        val gattAddresses = runCatching { manager?.getConnectedDevices(BluetoothProfile.GATT).orEmpty().map { it.address }.toSet() }.getOrDefault(emptySet())
-        val devices = (runCatching { manager?.getConnectedDevices(BluetoothProfile.GATT).orEmpty() }.getOrDefault(emptyList()) +
-            runCatching { btAdapter.bondedDevices.orEmpty() }.getOrDefault(emptySet()))
+    fun activeSystemConnectedHelmets(): List<HelmetDevice> {
+        if (!hasConnectPermission() || !isBluetoothEnabled()) return emptyList()
+        val btAdapter = adapter ?: return emptyList()
+        val gattDevices = runCatching { manager?.getConnectedDevices(BluetoothProfile.GATT).orEmpty() }.getOrDefault(emptyList())
+        val bondedConnected = runCatching {
+            btAdapter.bondedDevices.orEmpty().filter { it.isSystemConnectedOrNull() == true }
+        }.getOrDefault(emptyList())
+        return (gattDevices + bondedConnected)
             .distinctBy { it.address }
-        return devices.mapNotNull { dev ->
-            val rawName = runCatching { dev.name }.getOrNull()
-            val connectedInSystem = dev.address in gattAddresses || dev.isSystemConnectedOrNull() == true
-            val isTarget = !targetAddress.isNullOrBlank() && dev.address.equals(targetAddress, ignoreCase = true)
-            if (!HelmetProtocol.matchesHelmetName(rawName) && !isTarget) return@mapNotNull null
-            HelmetDevice(
-                name = rawName?.takeIf { it.isNotBlank() } ?: HelmetProtocol.DEVICE_PREFIX,
-                address = dev.address,
-                rssi = if (connectedInSystem) -45 else null,
-                lastSeenMs = System.currentTimeMillis(),
-                isCompatible = dev.address !in incompatibleAddresses,
-                isConnectable = true
-            )
-        }
+            .filter { runCatching { it.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN) != BluetoothDevice.DEVICE_TYPE_CLASSIC }
+            .mapNotNull { dev ->
+                val rawName = runCatching { dev.name }.getOrNull()
+                val isTarget = !targetAddress.isNullOrBlank() && dev.address.equals(targetAddress, ignoreCase = true)
+                if (!HelmetProtocol.matchesHelmetName(rawName) && !isTarget) return@mapNotNull null
+                HelmetDevice(
+                    name = rawName?.takeIf { it.isNotBlank() } ?: HelmetProtocol.DEVICE_PREFIX,
+                    address = dev.address,
+                    rssi = -45,
+                    lastSeenMs = System.currentTimeMillis(),
+                    isCompatible = dev.address !in incompatibleAddresses,
+                    isConnectable = true
+                )
+            }
     }
 
     private fun BluetoothDevice.isSystemConnectedOrNull(): Boolean? = runCatching {
@@ -216,7 +231,8 @@ class HelmetBleClient(private val context: Context) {
         // A second startScan with the same callback returns ALREADY_STARTED on several ROMs.
         if (scannerRunning) runCatching { scanner.stopScan(scanCallback) }
         scannerRunning = false
-        val seeded = knownSystemHelmets()
+        failedAutoAttachAddresses.clear()
+        val seeded = activeSystemConnectedHelmets()
         _devices.value = seeded
         findSystemConnectedHelmet(targetAddress)?.let { connectedHelmet ->
             connect(connectedHelmet.address, connectedHelmet.name, autoAttachedFromSystem = true)
@@ -266,7 +282,11 @@ class HelmetBleClient(private val context: Context) {
             _state.value = _state.value.copy(phase = ConnectionPhase.ERROR, message = "设备地址无效")
             return
         }
-        if (!autoAttachedFromSystem) incompatibleAddresses.remove(address)
+        if (!autoAttachedFromSystem) {
+            incompatibleAddresses.remove(address)
+            failedAutoAttachAddresses.remove(address)
+        }
+        currentAttemptAutoAttached = autoAttachedFromSystem
         stopScan()
         explicitDisconnect = false
         targetAddress = address
@@ -293,10 +313,15 @@ class HelmetBleClient(private val context: Context) {
         }
         // Some OEM stacks never call back on failed connection/MTU/service discovery.
         connectionTimeout = scope.launch {
-            delay(20_000)
+            delay(if (autoAttachedFromSystem) 8_000 else 20_000)
             synchronized(operations) {
                 if (gatt === active && _state.value.phase in setOf(ConnectionPhase.CONNECTING, ConnectionPhase.NEGOTIATING, ConnectionPhase.DISCOVERING, ConnectionPhase.SUBSCRIBING)) {
-                    failAndReconnect("连接准备超时，正在重新连接头盔")
+                    if (currentAttemptAutoAttached) {
+                        failedAutoAttachAddresses.add(address)
+                        stopAutoAttachCleanly("未检测到头盔在线，请开启头盔后扫描连接")
+                    } else {
+                        failAndReconnect("连接准备超时，正在重新连接头盔")
+                    }
                 }
             }
         }
@@ -549,6 +574,7 @@ class HelmetBleClient(private val context: Context) {
                 if (completedSubscriptions >= expectedSubscriptions) {
                     connectionTimeout?.cancel()
                     reconnectAttempt = 0
+                    currentAttemptAutoAttached = false
                     connectedElapsedMs = SystemClock.elapsedRealtime()
                     _state.value = _state.value.copy(
                         phase = ConnectionPhase.READY,
@@ -727,8 +753,33 @@ class HelmetBleClient(private val context: Context) {
         eventDecoder.reset()
         _audioCapabilities.value = null
         _state.value = _state.value.copy(phase = ConnectionPhase.DISCONNECTED, message = message)
+        if (currentAttemptAutoAttached) {
+            currentAttemptAutoAttached = false
+            callbackGatt.device?.address?.let { failedAutoAttachAddresses.add(it) }
+            return
+        }
         if (!explicitDisconnect) scheduleReconnect()
     }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopAutoAttachCleanly(message: String) {
+        currentAttemptAutoAttached = false
+        reconnectJob?.cancel()
+        connectionTimeout?.cancel()
+        connectedElapsedMs = 0L
+        clearOperations()
+        val active = gatt
+        gatt = null
+        runCatching { active?.disconnect() }
+        runCatching { active?.close() }
+        telemetryDecoder.reset()
+        eventDecoder.reset()
+        _audioCapabilities.value = null
+        _state.value = _state.value.copy(
+            phase = if (targetAddress == null) ConnectionPhase.UNBOUND else ConnectionPhase.DISCONNECTED,
+            message = message
+        )
     }
 
     private fun failAndReconnect(message: String) {

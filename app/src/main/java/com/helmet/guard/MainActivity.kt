@@ -80,7 +80,7 @@ class MainActivity : ComponentActivity() {
             val phase = ble.state.value.phase
             if (phase !in setOf(com.helmet.guard.domain.ConnectionPhase.UNBOUND, com.helmet.guard.domain.ConnectionPhase.DISCONNECTED)) return@launch
             val bound = appGraph.preferences.boundAddress.first()
-            val systemHelmet = ble.findSystemConnectedHelmet(bound, includeBondedFallback = true) ?: return@launch
+            val systemHelmet = ble.findSystemConnectedHelmet(bound) ?: return@launch
             startGuardService(HelmetGuardService.ACTION_CONNECT_ONLY)
             ble.connect(systemHelmet.address, systemHelmet.name, autoAttachedFromSystem = true)
         }

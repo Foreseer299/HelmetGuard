@@ -8,7 +8,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AddCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Warning
@@ -40,58 +39,21 @@ fun TelemetryScreen(
     startMonitoring: () -> Unit,
     runServiceAction: (String, Intent.() -> Unit) -> Unit
 ) {
-    val sample by graph.runtime.telemetry.collectAsState()
-    val detector by graph.runtime.detector.collectAsState()
     val recording by graph.recorder.state.collectAsState()
     val connection by graph.ble.state.collectAsState()
-    var accHistory by remember { mutableStateOf(emptyList<Float>()) }
-    var gyroHistory by remember { mutableStateOf(emptyList<Float>()) }
     var showRecordDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-
-    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    LaunchedEffect(sample?.receivedElapsedMs, connection.phase) {
-        while (true) {
-            now = SystemClock.elapsedRealtime()
-            delay(1_000)
-        }
-    }
-    val liveSample = sample?.takeIf { now - it.receivedElapsedMs in 0..5_000 }
-
-    LaunchedEffect(sample) {
-        sample?.takeIf { SystemClock.elapsedRealtime() - it.receivedElapsedMs in 0..5_000 }?.let {
-            accHistory = (accHistory + it.accelerationG).takeLast(120)
-            gyroHistory = (gyroHistory + it.angularSpeedDps).takeLast(120)
-        }
-    }
 
     LazyColumn(
         Modifier.statusBarsPadding().padding(horizontal = 18.dp),
         contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item {
-            RefinedHeader(
-                title = "实时数据",
-                subtitle = "最近 120 帧滚动波形与碰撞特征分析",
-                trailing = {
-                    StatusPill(
-                        when {
-                            recording.isRecording -> "记录 ${recording.sampleCount} 帧"
-                            liveSample != null -> "实时传输"
-                            else -> "等待设备"
-                        },
-                        when {
-                            recording.isRecording -> GuardRed
-                            liveSample != null -> GuardGreen
-                            else -> GuardOrange
-                        }
-                    )
-                }
-            )
+        item(key = "header") {
+            TelemetryHeader(graph = graph, recordingActive = recording.isRecording, sampleCount = recording.sampleCount)
         }
 
-        item {
+        item(key = "record-btn") {
             if (recording.isRecording) {
                 Button(
                     onClick = { scope.launch { graph.recorder.stop() } },
@@ -109,70 +71,23 @@ fun TelemetryScreen(
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth().height(48.dp)
                 ) {
-                    Icon(Icons.Outlined.AddCircle, null, modifier = Modifier.size(19.dp))
-                    Spacer(Modifier.width(6.dp))
                     Text("开始参数记录", fontWeight = FontWeight.Bold)
                 }
             }
         }
 
-        item {
-            InfoCard {
-                SectionTitle("三轴加速度", "单位：g · 波形展示合加速度")
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AxisTile("X 轴", liveSample?.ax, "g", GuardBlue, Modifier.weight(1f))
-                    AxisTile("Y 轴", liveSample?.ay, "g", GuardCyan, Modifier.weight(1f))
-                    AxisTile("Z 轴", liveSample?.az, "g", GuardPurple, Modifier.weight(1f))
-                    AxisTile("合计", liveSample?.accelerationG, "g", GuardRed, Modifier.weight(1f))
-                }
-                MiniLineChart(
-                    accHistory,
-                    GuardBlue,
-                    Modifier.fillMaxWidth().height(126.dp),
-                    emptyHint = "连接头盔或运行下方演练后显示加速度波形"
-                )
-            }
+        item(key = "live-charts") {
+            TelemetryLiveCharts(graph = graph)
         }
 
-        item {
-            InfoCard {
-                SectionTitle("三轴角速度", "单位：°/s · 波形展示合角速度")
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AxisTile("X 轴", liveSample?.gx, "°/s", GuardBlue, Modifier.weight(1f))
-                    AxisTile("Y 轴", liveSample?.gy, "°/s", GuardCyan, Modifier.weight(1f))
-                    AxisTile("Z 轴", liveSample?.gz, "°/s", GuardPurple, Modifier.weight(1f))
-                    AxisTile("合计", liveSample?.angularSpeedDps, "°/s", GuardOrange, Modifier.weight(1f))
-                }
-                MiniLineChart(
-                    gyroHistory,
-                    GuardCyan,
-                    Modifier.fillMaxWidth().height(126.dp),
-                    emptyHint = "连接头盔或运行下方演练后显示角速度波形"
-                )
-            }
+        item(key = "attitude-features") {
+            TelemetryAttitudeAndFeatures(graph = graph)
         }
 
-        item {
+        item(key = "lab-title") { RefinedSection("算法模拟演练", "断开头盔后可回放标准实验波形，绝不会发送真实短信") }
+        item(key = "lab-card") {
             InfoCard {
-                SectionTitle("姿态倾角与检测特征", detector.label)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AngleTile("横滚 Roll", liveSample?.roll, Modifier.weight(1f))
-                    AngleTile("俯仰 Pitch", liveSample?.pitch, Modifier.weight(1f))
-                    AngleTile("航向 Yaw", liveSample?.yaw, Modifier.weight(1f))
-                }
-                RefinedDivider()
-                FeatureRow("冲击峰值", "%.2f g".format(detector.features.peakAccelerationG))
-                FeatureRow("角速度峰值", "%.0f °/s".format(detector.features.peakAngularSpeedDps))
-                FeatureRow("姿态变化角", "%.1f°".format(detector.features.orientationChangeDeg))
-                FeatureRow("碰撞前运动分", "%.2f".format(detector.features.preImpactMotionScore))
-                FeatureRow("碰撞后方差 / RMS", "%.3f / %.1f".format(detector.features.postImpactAccVariance, detector.features.postImpactGyroRms))
-            }
-        }
-
-        item { RefinedSection("算法模拟演练", "断开头盔后可回放标准实验波形，绝不会发送真实短信") }
-        item {
-            InfoCard {
-                val nonCrash = MockScenario.entries.filter { it != MockScenario.CRASH }
+                val nonCrash = remember { MockScenario.entries.filter { it != MockScenario.CRASH } }
                 nonCrash.chunked(2).forEach { pair ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         pair.forEach { scenario ->
@@ -223,6 +138,135 @@ fun TelemetryScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun TelemetryHeader(graph: AppGraph, recordingActive: Boolean, sampleCount: Int) {
+    val sample by graph.runtime.telemetry.collectAsState()
+    var active by remember { mutableStateOf(false) }
+    LaunchedEffect(sample?.receivedElapsedMs) {
+        val ts = sample?.receivedElapsedMs
+        if (ts == null) {
+            active = false
+        } else {
+            val remaining = 5_000L - (SystemClock.elapsedRealtime() - ts)
+            if (remaining <= 0L) active = false
+            else {
+                active = true
+                delay(remaining + 100L)
+                active = false
+            }
+        }
+    }
+    RefinedHeader(
+        title = "实时数据",
+        subtitle = "最近 120 帧滚动波形与碰撞特征分析",
+        trailing = {
+            StatusPill(
+                when {
+                    recordingActive -> "记录 $sampleCount 帧"
+                    active -> "实时传输"
+                    else -> "等待设备"
+                },
+                when {
+                    recordingActive -> GuardRed
+                    active -> GuardGreen
+                    else -> GuardOrange
+                }
+            )
+        }
+    )
+}
+
+@Composable
+private fun TelemetryLiveCharts(graph: AppGraph) {
+    val sample by graph.runtime.telemetry.collectAsState()
+    var stale by remember { mutableStateOf(true) }
+    var accHistory by remember { mutableStateOf(emptyList<Float>()) }
+    var gyroHistory by remember { mutableStateOf(emptyList<Float>()) }
+
+    LaunchedEffect(sample?.receivedElapsedMs) {
+        val current = sample ?: run { stale = true; return@LaunchedEffect }
+        val remaining = 5_000L - (SystemClock.elapsedRealtime() - current.receivedElapsedMs)
+        if (remaining <= 0L) {
+            stale = true
+        } else {
+            stale = false
+            accHistory = (accHistory + current.accelerationG).takeLast(120)
+            gyroHistory = (gyroHistory + current.angularSpeedDps).takeLast(120)
+            delay(remaining + 100L)
+            stale = true
+        }
+    }
+
+    val liveSample = if (!stale) sample else null
+
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        InfoCard {
+            SectionTitle("三轴加速度", "单位：g · 波形展示合加速度")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AxisTile("X 轴", liveSample?.ax, "g", GuardBlue, Modifier.weight(1f))
+                AxisTile("Y 轴", liveSample?.ay, "g", GuardCyan, Modifier.weight(1f))
+                AxisTile("Z 轴", liveSample?.az, "g", GuardPurple, Modifier.weight(1f))
+                AxisTile("合计", liveSample?.accelerationG, "g", GuardRed, Modifier.weight(1f))
+            }
+            MiniLineChart(
+                accHistory,
+                GuardBlue,
+                Modifier.fillMaxWidth().height(126.dp),
+                emptyHint = "连接头盔或运行下方演练后显示加速度波形"
+            )
+        }
+
+        InfoCard {
+            SectionTitle("三轴角速度", "单位：°/s · 波形展示合角速度")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AxisTile("X 轴", liveSample?.gx, "°/s", GuardBlue, Modifier.weight(1f))
+                AxisTile("Y 轴", liveSample?.gy, "°/s", GuardCyan, Modifier.weight(1f))
+                AxisTile("Z 轴", liveSample?.gz, "°/s", GuardPurple, Modifier.weight(1f))
+                AxisTile("合计", liveSample?.angularSpeedDps, "°/s", GuardOrange, Modifier.weight(1f))
+            }
+            MiniLineChart(
+                gyroHistory,
+                GuardCyan,
+                Modifier.fillMaxWidth().height(126.dp),
+                emptyHint = "连接头盔或运行下方演练后显示角速度波形"
+            )
+        }
+    }
+}
+
+@Composable
+private fun TelemetryAttitudeAndFeatures(graph: AppGraph) {
+    val sample by graph.runtime.telemetry.collectAsState()
+    val detector by graph.runtime.detector.collectAsState()
+    var stale by remember { mutableStateOf(true) }
+    LaunchedEffect(sample?.receivedElapsedMs) {
+        val ts = sample?.receivedElapsedMs ?: run { stale = true; return@LaunchedEffect }
+        val remaining = 5_000L - (SystemClock.elapsedRealtime() - ts)
+        if (remaining <= 0L) stale = true
+        else {
+            stale = false
+            delay(remaining + 100L)
+            stale = true
+        }
+    }
+    val liveSample = if (!stale) sample else null
+
+    InfoCard {
+        SectionTitle("姿态倾角与检测特征", detector.label)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AngleTile("横滚 Roll", liveSample?.roll, Modifier.weight(1f))
+            AngleTile("俯仰 Pitch", liveSample?.pitch, Modifier.weight(1f))
+            AngleTile("航向 Yaw", liveSample?.yaw, Modifier.weight(1f))
+        }
+        RefinedDivider()
+        FeatureRow("冲击峰值", "%.2f g".format(detector.features.peakAccelerationG))
+        FeatureRow("角速度峰值", "%.0f °/s".format(detector.features.peakAngularSpeedDps))
+        FeatureRow("姿态变化角", "%.1f°".format(detector.features.orientationChangeDeg))
+        FeatureRow("碰撞前运动分", "%.2f".format(detector.features.preImpactMotionScore))
+        FeatureRow("碰撞后方差 / RMS", "%.3f / %.1f".format(detector.features.postImpactAccVariance, detector.features.postImpactGyroRms))
     }
 }
 

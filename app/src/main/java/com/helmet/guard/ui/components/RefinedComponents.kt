@@ -73,18 +73,32 @@ fun BrandBannerCard(
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val clickMod = if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
-    Card(
-        modifier = modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).then(clickMod),
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-    ) {
-        Column(
-            Modifier.fillMaxWidth().background(GuardSubtleHeroGradient).padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            content = content
-        )
+    val shape = RoundedCornerShape(24.dp)
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            modifier = modifier.fillMaxWidth(),
+            shape = shape,
+            color = Color.Transparent
+        ) {
+            Column(
+                Modifier.fillMaxWidth().background(GuardSubtleHeroGradient).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                content = content
+            )
+        }
+    } else {
+        Surface(
+            modifier = modifier.fillMaxWidth(),
+            shape = shape,
+            color = Color.Transparent
+        ) {
+            Column(
+                Modifier.fillMaxWidth().background(GuardSubtleHeroGradient).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                content = content
+            )
+        }
     }
 }
 
@@ -93,19 +107,38 @@ fun RefinedGroup(
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
     verticalSpacing: Dp = 6.dp,
+    onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
-    ) {
-        Column(
-            Modifier.padding(contentPadding),
-            verticalArrangement = Arrangement.spacedBy(verticalSpacing),
-            content = content
-        )
+    val shape = RoundedCornerShape(22.dp)
+    val border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            modifier = modifier.fillMaxWidth(),
+            shape = shape,
+            color = MaterialTheme.colorScheme.surface,
+            border = border
+        ) {
+            Column(
+                Modifier.padding(contentPadding),
+                verticalArrangement = Arrangement.spacedBy(verticalSpacing),
+                content = content
+            )
+        }
+    } else {
+        Surface(
+            modifier = modifier.fillMaxWidth(),
+            shape = shape,
+            color = MaterialTheme.colorScheme.surface,
+            border = border
+        ) {
+            Column(
+                Modifier.padding(contentPadding),
+                verticalArrangement = Arrangement.spacedBy(verticalSpacing),
+                content = content
+            )
+        }
     }
 }
 

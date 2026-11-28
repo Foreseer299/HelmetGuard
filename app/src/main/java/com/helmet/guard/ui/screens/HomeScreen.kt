@@ -4,7 +4,6 @@ import android.content.Intent
 import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,14 +21,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -40,7 +36,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -68,7 +63,9 @@ import com.helmet.guard.ui.theme.GuardGreen
 import com.helmet.guard.ui.theme.GuardHeroGradient
 import com.helmet.guard.ui.theme.GuardOrange
 import com.helmet.guard.ui.theme.GuardRed
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 @Composable
 fun HomeScreen(
@@ -81,8 +78,6 @@ fun HomeScreen(
     runServiceAction: (String, Intent.() -> Unit) -> Unit
 ) {
     val connection by graph.ble.state.collectAsState()
-    val sample by graph.runtime.telemetry.collectAsState()
-    val detector by graph.runtime.detector.collectAsState()
     val emergency by graph.incidents.state.collectAsState()
     val monitoring by graph.preferences.monitoringEnabled.collectAsState(initial = false)
     val contactsFlow = remember(graph) { graph.database.contacts().observeAll() }
@@ -92,32 +87,25 @@ fun HomeScreen(
     val oemConfirmed by graph.preferences.oemSetupConfirmed.collectAsState(initial = false)
     var confirmSos by remember { mutableStateOf(false) }
     val systemRevision = rememberSystemSettingsRevision()
-    val subscriptions = remember(systemRevision) { graph.sms.availableSubscriptions() }
+    val guide = remember(graph) { graph.reliability.guide() }
+    val enabledContacts = remember(contacts) { contacts.count { it.enabled } }
+    var failedChecks by remember { mutableStateOf(0) }
 
-    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    LaunchedEffect(connection.phase, sample?.receivedElapsedMs) {
-        while (true) {
-            now = SystemClock.elapsedRealtime()
-            delay(1_000)
+    // Offload Android system IPCs (Notification/Bluetooth/Power/Permission checks) from the UI thread.
+    LaunchedEffect(systemRevision, enabledContacts, selectedSim, oemConfirmed) {
+        failedChecks = withContext(Dispatchers.IO) {
+            val subscriptions = graph.sms.availableSubscriptions()
+            val simReady = subscriptions.any { it.first == selectedSim } || (selectedSim < 0 && subscriptions.size == 1)
+            graph.reliability.checks(enabledContacts, simReady, oemConfirmed).count { it.required && !it.passed }
         }
     }
-    val liveSample = sample?.takeIf { now - it.receivedElapsedMs in 0..5_000 }
-    val batterySample = liveSample?.takeIf { connection.isReady && it.batteryValid }
-
-    val enabledContacts = contacts.count { it.enabled }
-    val checks = graph.reliability.checks(
-        enabledContacts,
-        subscriptions.any { it.first == selectedSim } || (selectedSim < 0 && subscriptions.size == 1),
-        oemConfirmed
-    )
-    val failedChecks = checks.count { it.required && !it.passed }
 
     LazyColumn(
         Modifier.statusBarsPadding().padding(horizontal = 18.dp),
         contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item {
+        item(key = "header") {
             RefinedHeader(
                 title = "骑行守护",
                 subtitle = "每一程，都安心抵达",
@@ -130,11 +118,10 @@ fun HomeScreen(
             )
         }
 
-        item {
-            Card(
+        item(key = "hero") {
+            Surface(
                 shape = RoundedCornerShape(28.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.Transparent),
-                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+                color = Color.Transparent
             ) {
                 Column(
                     Modifier
@@ -210,97 +197,21 @@ fun HomeScreen(
             }
         }
 
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                MetricCard(
-                    icon = GuardIcons.Bolt,
-                    label = "合加速度",
-                    value = liveSample?.let { String.format("%.2f", it.accelerationG) } ?: "--",
-                    unit = "g",
-                    accent = GuardBlue,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricCard(
-                    icon = GuardIcons.Gyro,
-                    label = "角速度",
-                    value = liveSample?.let { String.format("%.0f", it.angularSpeedDps) } ?: "--",
-                    unit = "°/s",
-                    accent = GuardCyan,
-                    modifier = Modifier.weight(1f)
-                )
-            }
+        item(key = "metrics") {
+            HomeLiveMetrics(graph = graph, bleReady = connection.isReady)
         }
 
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                MetricCard(
-                    icon = GuardIcons.Battery,
-                    label = "头盔电量",
-                    value = batterySample?.batteryPercent?.toString() ?: "--",
-                    unit = if (batterySample != null) "%" else "未上报",
-                    accent = GuardGreen,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricCard(
-                    icon = GuardIcons.Radar,
-                    label = "事故置信度",
-                    value = "${(detector.confidence * 100).toInt()}",
-                    unit = "%",
-                    accent = GuardOrange,
-                    modifier = Modifier.weight(1f)
-                )
-            }
+        item(key = "detector") {
+            HomeDetectorCard(graph = graph, openTelemetry = openTelemetry)
         }
 
-        item {
-            InfoCard {
-                SectionTitle("检测引擎", detector.label) {
-                    StatusPill(
-                        when (detector.stage) {
-                            DetectorStage.IDLE -> "监测中"
-                            DetectorStage.CANDIDATE, DetectorStage.OBSERVING -> "复核冲击"
-                            DetectorStage.VERIFYING_STILLNESS -> "确认状态"
-                            DetectorStage.COOLDOWN -> "事故处理中"
-                        },
-                        if (detector.confidence > 0.65f) GuardRed else GuardGreen
-                    )
-                }
-                LinearProgressIndicator(
-                    progress = { detector.confidence },
-                    modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
-                    color = if (detector.confidence > 0.65f) GuardRed else GuardBlue,
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                )
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        "峰值 %.2fg · 旋转 %.0f°/s · 姿态 %.0f°".format(
-                            detector.features.peakAccelerationG,
-                            detector.features.peakAngularSpeedDps,
-                            detector.features.orientationChangeDeg
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    TextButton(
-                        onClick = openTelemetry,
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                    ) {
-                        Text("实时曲线 →", style = MaterialTheme.typography.labelLarge)
-                    }
-                }
-            }
-        }
-
-        item {
+        item(key = "contacts") {
             Surface(
+                onClick = openContacts,
                 shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).clickable(onClick = openContacts)
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -325,7 +236,7 @@ fun HomeScreen(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            "管理紧急联系人（当前启用 $enabledContacts 位）· ${graph.reliability.guide().systemName}",
+                            "管理紧急联系人（当前启用 $enabledContacts 位）· ${guide.systemName}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -339,7 +250,7 @@ fun HomeScreen(
             }
         }
 
-        item {
+        item(key = "sos") {
             Surface(
                 onClick = { confirmSos = true },
                 shape = RoundedCornerShape(18.dp),
@@ -383,5 +294,115 @@ fun HomeScreen(
             },
             dismissButton = { TextButton(onClick = { confirmSos = false }) { Text("返回") } }
         )
+    }
+}
+
+@Composable
+private fun HomeLiveMetrics(graph: AppGraph, bleReady: Boolean) {
+    val sample by graph.runtime.telemetry.collectAsState()
+    val detector by graph.runtime.detector.collectAsState()
+    var stale by remember { mutableStateOf(false) }
+
+    LaunchedEffect(sample?.receivedElapsedMs) {
+        val ts = sample?.receivedElapsedMs
+        if (ts == null) {
+            stale = true
+        } else {
+            val remaining = 5_000L - (SystemClock.elapsedRealtime() - ts)
+            if (remaining <= 0L) {
+                stale = true
+            } else {
+                stale = false
+                delay(remaining + 100L)
+                stale = true
+            }
+        }
+    }
+
+    val liveSample = if (!stale) sample else null
+    val batterySample = liveSample?.takeIf { bleReady && it.batteryValid }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            MetricCard(
+                icon = GuardIcons.Bolt,
+                label = "合加速度",
+                value = liveSample?.let { String.format("%.2f", it.accelerationG) } ?: "--",
+                unit = "g",
+                accent = GuardBlue,
+                modifier = Modifier.weight(1f)
+            )
+            MetricCard(
+                icon = GuardIcons.Gyro,
+                label = "角速度",
+                value = liveSample?.let { String.format("%.0f", it.angularSpeedDps) } ?: "--",
+                unit = "°/s",
+                accent = GuardCyan,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            MetricCard(
+                icon = GuardIcons.Battery,
+                label = "头盔电量",
+                value = batterySample?.batteryPercent?.toString() ?: "--",
+                unit = if (batterySample != null) "%" else "未上报",
+                accent = GuardGreen,
+                modifier = Modifier.weight(1f)
+            )
+            MetricCard(
+                icon = GuardIcons.Radar,
+                label = "事故置信度",
+                value = "${(detector.confidence * 100).toInt()}",
+                unit = "%",
+                accent = GuardOrange,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomeDetectorCard(graph: AppGraph, openTelemetry: () -> Unit) {
+    val detector by graph.runtime.detector.collectAsState()
+    InfoCard {
+        SectionTitle("检测引擎", detector.label) {
+            StatusPill(
+                when (detector.stage) {
+                    DetectorStage.IDLE -> "监测中"
+                    DetectorStage.CANDIDATE, DetectorStage.OBSERVING -> "复核冲击"
+                    DetectorStage.VERIFYING_STILLNESS -> "确认状态"
+                    DetectorStage.COOLDOWN -> "事故处理中"
+                },
+                if (detector.confidence > 0.65f) GuardRed else GuardGreen
+            )
+        }
+        LinearProgressIndicator(
+            progress = { detector.confidence },
+            modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
+            color = if (detector.confidence > 0.65f) GuardRed else GuardBlue,
+            trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        )
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                "峰值 %.2fg · 旋转 %.0f°/s · 姿态 %.0f°".format(
+                    detector.features.peakAccelerationG,
+                    detector.features.peakAngularSpeedDps,
+                    detector.features.orientationChangeDeg
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            TextButton(
+                onClick = openTelemetry,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+            ) {
+                Text("实时曲线 →", style = MaterialTheme.typography.labelLarge)
+            }
+        }
     }
 }
