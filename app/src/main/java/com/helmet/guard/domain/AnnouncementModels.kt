@@ -57,7 +57,8 @@ data class Announcement(
     val createdElapsedMs: Long,
     val expiresAtElapsedMs: Long,
     val fingerprint: String,
-    val sourcePackage: String
+    val sourcePackage: String,
+    val requiresContacts: Boolean = false
 )
 
 data class AnnouncementEvaluation(

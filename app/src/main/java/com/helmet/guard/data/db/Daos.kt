@@ -56,10 +56,16 @@ interface TelemetryDao {
     @Query("UPDATE telemetry_sessions SET eventSummary = :summary WHERE id = :id")
     suspend fun updateEventSummary(id: Long, summary: String)
 
-    @Query("UPDATE telemetry_samples SET alarmTriggered = :alarmCode WHERE id = (SELECT id FROM telemetry_samples WHERE sessionId = :sessionId ORDER BY id DESC LIMIT 1)")
+    @Query("UPDATE telemetry_samples SET alarmTriggered = CASE WHEN alarmTriggered IS NULL OR alarmTriggered = '' OR alarmTriggered = :alarmCode THEN :alarmCode ELSE 'PHONE_AND_HARDWARE' END WHERE id = (SELECT id FROM telemetry_samples WHERE sessionId = :sessionId ORDER BY id DESC LIMIT 1)")
     suspend fun markLatestSampleAlarm(sessionId: Long, alarmCode: String)
 
-    @Query("UPDATE telemetry_sessions SET endedAtMs = :endedAtMs WHERE endedAtMs IS NULL")
+    @Query("SELECT COALESCE(MAX(id), 0) FROM telemetry_samples WHERE sessionId = :sessionId")
+    suspend fun lastSampleId(sessionId: Long): Long
+
+    @Query("SELECT * FROM telemetry_samples WHERE sessionId = :sessionId AND id > :afterId AND id <= :throughId ORDER BY id LIMIT 500")
+    suspend fun exportPage(sessionId: Long, afterId: Long, throughId: Long): List<TelemetrySampleEntity>
+
+    @Query("UPDATE telemetry_sessions SET endedAtMs = :endedAtMs, sampleCount = (SELECT COUNT(*) FROM telemetry_samples WHERE sessionId = telemetry_sessions.id) WHERE endedAtMs IS NULL")
     suspend fun closeAbandonedSessions(endedAtMs: Long)
 
     @Query("DELETE FROM telemetry_sessions WHERE id = :id")

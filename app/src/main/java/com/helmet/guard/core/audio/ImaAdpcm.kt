@@ -11,9 +11,13 @@ data class ImaAdpcmBlock(
     val validSamples: Int,
     val encoded: ByteArray
 ) {
+    init {
+        require(stepIndex in 0..88 && validSamples in 1..256 && encoded.size == validSamples / 2)
+    }
+
     fun toByteArray(): ByteArray = ByteBuffer.allocate(8 + encoded.size).order(ByteOrder.LITTLE_ENDIAN)
         .putShort(predictor)
-        .put(stepIndex.coerceIn(0, 88).toByte())
+        .put(stepIndex.toByte())
         .put(0)
         .putShort(validSamples.toShort())
         .putShort(encoded.size.toShort())
@@ -55,7 +59,7 @@ object ImaAdpcmCodec {
     }
 
     fun encodeBlock(samples: ShortArray, offset: Int = 0, count: Int = samples.size - offset): ImaAdpcmBlock {
-        require(offset >= 0 && count in 1..MAX_BLOCK_SAMPLES && offset + count <= samples.size)
+        require(offset >= 0 && count in 1..MAX_BLOCK_SAMPLES && offset <= samples.size - count)
         val first = samples[offset]
         var predictor = first.toInt()
         var stepIndex = chooseInitialIndex(samples, offset, count)

@@ -3,6 +3,12 @@ package com.helmet.guard.data.recording
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
+import androidx.room.withTransaction
+import com.helmet.guard.data.db.GuardDatabase
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import com.helmet.guard.appGraph
 import com.helmet.guard.data.db.TelemetryDao
 import com.helmet.guard.data.db.TelemetrySampleEntity
@@ -34,14 +40,40 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
 
-class TelemetryRecorder(
-    private val context: Context,
-    private val dao: TelemetryDao
+class TelemetryRecorder internal constructor(
+    private val dao: TelemetryDao,
+    private val scope: CoroutineScope,
+    private val transaction: suspend (suspend () -> Unit) -> Unit = { it() },
+    private val warn: (String) -> Unit = {},
+    private val getContext: () -> Context
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ ->
-        context.appGraph.runtime.postMessage("参数记录未保存，请检查存储空间")
-    })
+    constructor(context: Context, database: GuardDatabase) : this(
+        database.telemetry(), CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ ->
+            context.appGraph.runtime.postMessage("参数记录未保存，请检查存储空间")
+        }), { block -> database.withTransaction { block() } },
+        { message -> context.appGraph.runtime.postMessage(message) }, { context }
+    )
+
     private val mutex = Mutex()
+    private val exportMutex = Mutex()
+    private var editRevision = 0L
+    private var recoveryComplete = false
+    @Volatile private var failures = 0
+    private var dropped = 0L
+    private var closingAtMs: Long? = null
+
+    // The DB must commit before mutating the in-memory mirror, even if the caller leaves the screen.
+    private suspend fun commit(block: suspend () -> Unit) {
+        currentCoroutineContext().ensureActive()
+        withContext(NonCancellable) { transaction(block) }
+    }
+
+    private suspend fun recover() {
+        if (!recoveryComplete) {
+            dao.closeAbandonedSessions(System.currentTimeMillis())
+            recoveryComplete = true
+        }
+    }
     @Volatile private var recordingSimulation = false
     val isSimulationRecording: Boolean get() = _state.value.isRecording && recordingSimulation
     private val pending = mutableListOf<TelemetrySampleEntity>()
@@ -50,7 +82,15 @@ class TelemetryRecorder(
     private var forwardMarkerJob: Job? = null
     private val _state = MutableStateFlow(RecordingState())
     val state: StateFlow<RecordingState> = _state.asStateFlow()
-    private val recoveryJob = scope.launch { dao.closeAbandonedSessions(System.currentTimeMillis()) }
+    private val recoveryJob = scope.launch {
+        try {
+            recover()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            warn("上次记录暂未恢复，下次录制前重试")
+        }
+    }
 
     val sessions: StateFlow<List<RecordingSession>> = dao.observeSessions().map { rows ->
         rows.map { it.toDomain() }
@@ -59,12 +99,31 @@ class TelemetryRecorder(
     init {
         scope.launch {
             while (isActive) {
-                delay(1_000)
-                flush()
+                delay(1_000L shl failures.coerceIn(0, 5))
+                try {
+                    mutex.withLock { if (closingAtMs != null) stopLocked() else flushLocked() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // flushLocked retains the batch. Do not retry at the IMU frame rate.
+                }
             }
         }
     }
 
+    // User actions are launched directly by the screen. Surface storage errors without
+    // crashing its scope, while retaining coroutine cancellation and the last good session.
+    private suspend fun <T> userAction(fallback: T, message: String, action: suspend () -> T): T =
+        try {
+            mutex.withLock { action() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            warn(message)
+            fallback
+        }
+
+    /** Returns a positive Room id, or zero if storage prevented the start. */
     suspend fun start(
         label: RecordingLabel,
         notes: String,
@@ -74,26 +133,27 @@ class TelemetryRecorder(
     ): Long {
         recoveryJob.join()
         require(channels.hasAny) { "至少选择一项记录参数" }
-        return mutex.withLock {
+        return userAction(0L, "无法开始录制，请检查存储空间") {
+            recover()
             stopLocked()
             val now = System.currentTimeMillis()
-            val id = dao.insertSession(
-                TelemetrySessionEntity(
-                    startedAtMs = now,
-                    endedAtMs = null,
-                    label = label.name,
-                    notes = notes.trim(),
-                    recordAcceleration = channels.acceleration,
-                    recordGyroscope = channels.gyroscope,
-                    recordAttitude = channels.attitude,
-                    recordDeviceState = channels.deviceState,
-                    recordDetectorFeatures = channels.detectorFeatures,
-                    sampleCount = 0,
-                    deviceName = deviceName,
-                    isSimulation = isSimulation,
-                    eventSummary = ""
-                )
+            val session = TelemetrySessionEntity(
+                startedAtMs = now,
+                endedAtMs = null,
+                label = label.name,
+                notes = notes.trim(),
+                recordAcceleration = channels.acceleration,
+                recordGyroscope = channels.gyroscope,
+                recordAttitude = channels.attitude,
+                recordDeviceState = channels.deviceState,
+                recordDetectorFeatures = channels.detectorFeatures,
+                sampleCount = 0,
+                deviceName = deviceName,
+                isSimulation = isSimulation,
+                eventSummary = ""
             )
+            val id = withContext(NonCancellable) { dao.insertSession(session) }
+            dropped = 0
             recordingSimulation = isSimulation
             previousSample = null
             nextMarkerId = 1
@@ -102,17 +162,29 @@ class TelemetryRecorder(
         }
     }
 
-    suspend fun stop() = mutex.withLock { stopLocked() }
+    suspend fun stop() = userAction(Unit, "正在等待存储恢复，停止保存将自动重试") { stopLocked() }
 
     private suspend fun stopLocked() {
-        forwardMarkerJob?.cancel()
-        forwardMarkerJob = null
         val current = _state.value
         val id = current.activeSessionId ?: return
+        val ended = closingAtMs ?: System.currentTimeMillis().also { closingAtMs = it }
         flushLocked()
         val summary = buildEventSummary(current.markers, current.suppressedAlerts)
-        dao.updateEventSummary(id, summary)
-        dao.finishSession(id, System.currentTimeMillis(), _state.value.sampleCount)
+        try {
+            commit {
+                dao.updateEventSummary(id, summary)
+                dao.finishSession(id, ended, current.sampleCount)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            failures = (failures + 1).coerceAtMost(5)
+            throw error
+        }
+        failures = 0
+        closingAtMs = null
+        forwardMarkerJob?.cancel()
+        forwardMarkerJob = null
         previousSample = null
         _state.value = RecordingState(channels = current.channels, label = current.label)
     }
@@ -126,47 +198,51 @@ class TelemetryRecorder(
         if (recordingSimulation != isSimulation) return
         val current = _state.value
         val sessionId = current.activeSessionId ?: return
-        val c = current.channels
-
-        val prev = previousSample
-        val dtSec = if (prev != null) ((sample.receivedElapsedMs - prev.receivedElapsedMs).coerceIn(10L, 1_000L)) / 1_000f else null
-        val linearAcc = abs(sample.accelerationG - 1.0f)
-        val jerk = if (prev != null && dtSec != null) abs(sample.accelerationG - prev.accelerationG) / dtSec else 0f
-
-        val row = TelemetrySampleEntity(
-            sessionId = sessionId,
-            receivedAtMs = sample.receivedAtMs,
-            deviceTimestampMs = sample.deviceTimestampMs,
-            sequence = sample.sequence,
-            ax = sample.ax.takeIf { c.acceleration },
-            ay = sample.ay.takeIf { c.acceleration },
-            az = sample.az.takeIf { c.acceleration },
-            accelerationG = sample.accelerationG.takeIf { c.acceleration },
-            gx = sample.gx.takeIf { c.gyroscope },
-            gy = sample.gy.takeIf { c.gyroscope },
-            gz = sample.gz.takeIf { c.gyroscope },
-            angularSpeedDps = sample.angularSpeedDps.takeIf { c.gyroscope },
-            roll = sample.roll.takeIf { c.attitude },
-            pitch = sample.pitch.takeIf { c.attitude },
-            yaw = sample.yaw.takeIf { c.attitude },
-            batteryPercent = sample.batteryPercent.takeIf { c.deviceState && sample.batteryValid },
-            batteryValid = sample.batteryValid.takeIf { c.deviceState },
-            imuHealthy = sample.imuHealthy.takeIf { c.deviceState },
-            calibrated = sample.calibrated.takeIf { c.deviceState },
-            detectorStage = detector.stage.name.takeIf { c.detectorFeatures },
-            detectorConfidence = detector.confidence.takeIf { c.detectorFeatures },
-            impactPeakG = detector.features.peakAccelerationG.takeIf { c.detectorFeatures },
-            orientationChangeDeg = detector.features.orientationChangeDeg.takeIf { c.detectorFeatures },
-            rejection = detector.lastRejection?.name.takeIf { c.detectorFeatures },
-            linearAccG = linearAcc.takeIf { c.acceleration },
-            jerkGps = jerk.takeIf { c.acceleration },
-            preImpactMotion = detector.features.preImpactMotionScore.takeIf { c.detectorFeatures },
-            postImpactGyroRms = detector.features.postImpactGyroRms.takeIf { c.detectorFeatures },
-            alarmTriggered = alarmTriggered
-        )
         mutex.withLock {
             val latest = _state.value
-            if (latest.activeSessionId != sessionId || recordingSimulation != isSimulation) return@withLock
+            if (closingAtMs != null || latest.activeSessionId != sessionId || recordingSimulation != isSimulation) return@withLock
+            if (pending.size >= MAX_PENDING) {
+                if (dropped++ == 0L) warn("存储持续不可写，录制缓冲已满，部分新样本未保存")
+                return@withLock
+            }
+            val c = current.channels
+
+            val prev = previousSample
+            val dtSec = if (prev != null) ((sample.receivedElapsedMs - prev.receivedElapsedMs).coerceIn(10L, 1_000L)) / 1_000f else null
+            val linearAcc = abs(sample.accelerationG - 1.0f)
+            val jerk = if (prev != null && dtSec != null) abs(sample.accelerationG - prev.accelerationG) / dtSec else 0f
+
+            val row = TelemetrySampleEntity(
+                sessionId = sessionId,
+                receivedAtMs = sample.receivedAtMs,
+                deviceTimestampMs = sample.deviceTimestampMs,
+                sequence = sample.sequence,
+                ax = sample.ax.takeIf { c.acceleration },
+                ay = sample.ay.takeIf { c.acceleration },
+                az = sample.az.takeIf { c.acceleration },
+                accelerationG = sample.accelerationG.takeIf { c.acceleration },
+                gx = sample.gx.takeIf { c.gyroscope },
+                gy = sample.gy.takeIf { c.gyroscope },
+                gz = sample.gz.takeIf { c.gyroscope },
+                angularSpeedDps = sample.angularSpeedDps.takeIf { c.gyroscope },
+                roll = sample.roll.takeIf { c.attitude },
+                pitch = sample.pitch.takeIf { c.attitude },
+                yaw = sample.yaw.takeIf { c.attitude },
+                batteryPercent = sample.batteryPercent.takeIf { c.deviceState && sample.batteryValid },
+                batteryValid = sample.batteryValid.takeIf { c.deviceState },
+                imuHealthy = sample.imuHealthy.takeIf { c.deviceState },
+                calibrated = sample.calibrated.takeIf { c.deviceState },
+                detectorStage = detector.stage.name.takeIf { c.detectorFeatures },
+                detectorConfidence = detector.confidence.takeIf { c.detectorFeatures },
+                impactPeakG = detector.features.peakAccelerationG.takeIf { c.detectorFeatures },
+                orientationChangeDeg = detector.features.orientationChangeDeg.takeIf { c.detectorFeatures },
+                rejection = detector.lastRejection?.name.takeIf { c.detectorFeatures },
+                linearAccG = linearAcc.takeIf { c.acceleration },
+                jerkGps = jerk.takeIf { c.acceleration },
+                preImpactMotion = detector.features.preImpactMotionScore.takeIf { c.detectorFeatures },
+                postImpactGyroRms = detector.features.postImpactGyroRms.takeIf { c.detectorFeatures },
+                alarmTriggered = alarmTriggered
+            )
             previousSample = sample
             pending += row
             val extraSuppressed = if (alarmTriggered != null) 1 else 0
@@ -174,27 +250,35 @@ class TelemetryRecorder(
                 sampleCount = latest.sampleCount + 1,
                 suppressedAlerts = latest.suppressedAlerts + extraSuppressed
             )
-            if (pending.size >= 100) flushLocked()
+            if (pending.size >= 100 && failures == 0) flushLocked()
         }
     }
 
     suspend fun recordSuppressedHardwareAlert(code: String = "HELMET_HARDWARE") = mutex.withLock {
         val current = _state.value
         val sessionId = current.activeSessionId ?: return@withLock
-        if (pending.isNotEmpty()) {
-            val idx = pending.lastIndex
-            val prevCode = pending[idx].alarmTriggered
-            val merged = when {
-                prevCode.isNullOrBlank() -> code
-                prevCode == code -> code
+        if (closingAtMs != null) return@withLock
+        val nextSuppressed = current.suppressedAlerts + 1
+        val batch = pending.toMutableList()
+        if (batch.isNotEmpty()) {
+            val previous = batch.last()
+            val merged = when (previous.alarmTriggered) {
+                null, "", code -> code
                 else -> "PHONE_AND_HARDWARE"
             }
-            pending[idx] = pending[idx].copy(alarmTriggered = merged)
-        } else {
-            dao.markLatestSampleAlarm(sessionId, code)
+            batch[batch.lastIndex] = previous.copy(alarmTriggered = merged)
         }
-        val nextSuppressed = current.suppressedAlerts + 1
-        dao.updateEventSummary(sessionId, buildEventSummary(current.markers, nextSuppressed))
+        commit {
+            if (batch.isEmpty()) dao.markLatestSampleAlarm(sessionId, code)
+            else {
+                dao.insertSamples(batch)
+                dao.updateCount(sessionId, current.sampleCount)
+            }
+            dao.updateEventSummary(sessionId, buildEventSummary(current.markers, nextSuppressed))
+        }
+        editRevision++
+        pending.clear()
+        failures = 0
         _state.value = current.copy(suppressedAlerts = nextSuppressed)
     }
 
@@ -208,10 +292,11 @@ class TelemetryRecorder(
         lookbackSeconds: Int = 25,
         forwardSeconds: Int = 8,
         nowMs: Long = System.currentTimeMillis()
-    ): String = mutex.withLock {
+    ): String = userAction("标签未保存", "标签未保存，请检查存储空间") {
+        if (closingAtMs != null) return@userAction "记录正在停止"
         val cleaned = tag.trim()
         val current = _state.value
-        val sessionId = current.activeSessionId ?: return@withLock "请先开始记录后再打标签"
+        val sessionId = current.activeSessionId ?: return@userAction "请先开始记录后再打标签"
         flushLocked()
         val markerId = nextMarkerId++
         val lookbackMs = lookbackSeconds.coerceIn(3, 45) * 1_000L
@@ -226,19 +311,24 @@ class TelemetryRecorder(
                 angularSpeedDps = it.angularSpeedDps ?: 0f
             )
         }
-        return@withLock when (val aligned = EventWaveAligner.alignOnTap(wavePoints, nowMs, lookbackEnabled, lookbackMs, forwardMs)) {
+        return@userAction when (val aligned = EventWaveAligner.alignOnTap(wavePoints, nowMs, lookbackEnabled, lookbackMs, forwardMs)) {
             is WaveAlignmentResult.Aligned -> {
-                val count = dao.applyEventTag(sessionId, aligned.fromMs, aligned.toMs, cleaned, markerId)
-                val marker = EventMarkerSummary(
-                    markerId = markerId,
-                    tag = cleaned,
-                    tappedAtMs = nowMs,
-                    peakAtMs = aligned.peakMs,
-                    peakAccG = aligned.peakAccG,
-                    frameCount = count
-                )
-                val updatedMarkers = (listOf(marker) + current.markers).take(30)
-                dao.updateEventSummary(sessionId, buildEventSummary(updatedMarkers, current.suppressedAlerts))
+                var count = 0
+                var updatedMarkers = current.markers
+                commit {
+                    count = dao.applyEventTag(sessionId, aligned.fromMs, aligned.toMs, cleaned, markerId)
+                    val marker = EventMarkerSummary(
+                        markerId = markerId,
+                        tag = cleaned,
+                        tappedAtMs = nowMs,
+                        peakAtMs = aligned.peakMs,
+                        peakAccG = aligned.peakAccG,
+                        frameCount = count
+                    )
+                    updatedMarkers = (listOf(marker) + current.markers).take(30)
+                    dao.updateEventSummary(sessionId, buildEventSummary(updatedMarkers, current.suppressedAlerts))
+                }
+                editRevision++
                 _state.value = _state.value.copy(markers = updatedMarkers, pendingForwardTag = null)
                 val agoSec = ((nowMs - aligned.peakMs).coerceAtLeast(0L)) / 1_000f
                 "已贴标「$cleaned」：自动锁定 %.1f 秒前波动峰值（%.2fg，%d 帧）".format(agoSec, aligned.peakAccG, count)
@@ -270,7 +360,7 @@ class TelemetryRecorder(
 
     private suspend fun finalizeForwardEvent(sessionId: Long, markerId: Int, tag: String, tappedAtMs: Long) = mutex.withLock {
         val current = _state.value
-        if (current.activeSessionId != sessionId) return@withLock
+        if (closingAtMs != null || current.activeSessionId != sessionId) return@withLock
         if (current.markers.none { it.markerId == markerId }) return@withLock
         flushLocked()
         val endMs = System.currentTimeMillis()
@@ -279,38 +369,49 @@ class TelemetryRecorder(
             WavePoint(it.receivedAtMs, it.accelerationG ?: 1f, it.angularSpeedDps ?: 0f)
         }
         val aligned = EventWaveAligner.alignForwardWindow(points, tappedAtMs)
-        val count = dao.applyEventTag(sessionId, aligned.fromMs, aligned.toMs, tag, markerId)
-        val updated = current.markers.map { existing ->
-            if (existing.markerId == markerId) {
-                existing.copy(
-                    peakAtMs = aligned.peakMs,
-                    peakAccG = aligned.peakAccG,
-                    frameCount = count,
-                    pendingForward = false
-                )
-            } else existing
+        var updated = current.markers
+        var count = 0
+        commit {
+            count = dao.applyEventTag(sessionId, aligned.fromMs, aligned.toMs, tag, markerId)
+            updated = current.markers.map { existing ->
+                if (existing.markerId == markerId) {
+                    existing.copy(
+                        peakAtMs = aligned.peakMs,
+                        peakAccG = aligned.peakAccG,
+                        frameCount = count,
+                        pendingForward = false
+                    )
+                } else existing
+            }
+            dao.updateEventSummary(sessionId, buildEventSummary(updated, current.suppressedAlerts))
         }
-        dao.updateEventSummary(sessionId, buildEventSummary(updated, current.suppressedAlerts))
+        editRevision++
         _state.value = _state.value.copy(
             markers = updated,
             pendingForwardTag = if (_state.value.pendingForwardTag == tag) null else _state.value.pendingForwardTag
         )
-        context.appGraph.runtime.postMessage("「$tag」波动校准完成（峰值 %.2fg，%d 帧）".format(aligned.peakAccG, count))
+        getContext().appGraph.runtime.postMessage("「$tag」波动校准完成（峰值 %.2fg，%d 帧）".format(aligned.peakAccG, count))
     }
 
-    suspend fun undoMarker(markerId: Int) = mutex.withLock {
+    suspend fun undoMarker(markerId: Int) = userAction(Unit, "撤销未保存，请检查存储空间") {
+        if (closingAtMs != null) return@userAction
         val current = _state.value
-        val sessionId = current.activeSessionId ?: return@withLock
+        val sessionId = current.activeSessionId ?: return@userAction
         flushLocked()
-        dao.clearEventMarker(sessionId, markerId)
         val updated = current.markers.filterNot { it.markerId == markerId }
-        dao.updateEventSummary(sessionId, buildEventSummary(updated, current.suppressedAlerts))
+        commit {
+            dao.clearEventMarker(sessionId, markerId)
+            dao.updateEventSummary(sessionId, buildEventSummary(updated, current.suppressedAlerts))
+        }
+        editRevision++
         _state.value = current.copy(markers = updated, pendingForwardTag = null)
     }
 
-    suspend fun delete(sessionId: Long) = mutex.withLock {
-        if (_state.value.activeSessionId == sessionId) stopLocked()
-        dao.deleteSession(sessionId)
+    suspend fun delete(sessionId: Long) = exportMutex.withLock {
+        mutex.withLock {
+            if (_state.value.activeSessionId == sessionId) stopLocked()
+            dao.deleteSession(sessionId)
+        }
     }
 
     suspend fun loadSamples(sessionId: Long): List<TelemetrySampleEntity> = mutex.withLock {
@@ -318,50 +419,107 @@ class TelemetryRecorder(
         dao.samples(sessionId)
     }
 
-    suspend fun createCsvShareIntent(sessionId: Long): Intent? = withContext(Dispatchers.IO) {
-        flush()
-        val session = dao.session(sessionId) ?: return@withContext null
-        val rows = dao.samples(sessionId)
-        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val file = File(exportDir, "helmetguard-${session.id}-${session.label}.csv")
-        file.bufferedWriter().use { writer ->
-            writer.appendLine("receivedAtMs,deviceTimestampMs,sequence,sessionLabel,eventTag,eventMarkerId,wouldTriggerAlarm,alarmTriggerSource,ax,ay,az,totalAccG,linearAccG,jerkGps,gx,gy,gz,totalGyroDps,roll,pitch,yaw,battery,batteryValid,imuHealthy,calibrated,detectorStage,confidence,impactPeakG,orientationChangeDeg,preImpactMotion,postImpactGyroRms,rejection")
+    // Pin a high water mark and serialize deletion. Appending new samples may continue during I/O.
+    private suspend fun readSnapshot(
+        sessionId: Long, begin: (TelemetrySessionEntity) -> Unit, consume: (TelemetrySampleEntity) -> Unit
+    ): Boolean = exportMutex.withLock export@{
+        val (session, throughId, revision) = mutex.withLock {
+            if (_state.value.activeSessionId == sessionId) flushLocked()
+            val row = dao.session(sessionId) ?: return@export false
+            Triple(row, dao.lastSampleId(sessionId), editRevision)
+        }
+        var last = 0L
+        var written = 0
+        begin(session)
+        while (last < throughId) {
+            currentCoroutineContext().ensureActive()
+            val rows = dao.exportPage(sessionId, last, throughId)
+            check(rows.isNotEmpty())
             rows.forEach { r ->
-                val wouldTrigger = !r.alarmTriggered.isNullOrBlank()
-                writer.appendLine(listOf(
-                    r.receivedAtMs, r.deviceTimestampMs, r.sequence,
-                    session.label, r.eventTag, r.eventMarkerId,
-                    wouldTrigger, r.alarmTriggered,
-                    r.ax, r.ay, r.az, r.accelerationG, r.linearAccG, r.jerkGps,
-                    r.gx, r.gy, r.gz, r.angularSpeedDps,
-                    r.roll, r.pitch, r.yaw, r.batteryPercent, r.batteryValid,
-                    r.imuHealthy, r.calibrated, r.detectorStage, r.detectorConfidence,
-                    r.impactPeakG, r.orientationChangeDeg, r.preImpactMotion, r.postImpactGyroRms,
-                    r.rejection
-                ).joinToString(",") { csv(it) })
+                check(r.id > last && r.id <= throughId && r.sessionId == sessionId)
+                last = r.id
+                written++
+                consume(r)
             }
+        }
+        check(written == session.sampleCount && mutex.withLock { editRevision == revision }) {
+            "Recording changed during export"
+        }
+        true
+    }
+
+    internal suspend fun loadDetails(sessionId: Long): RecordingDetails {
+        var summary = RecordingDetails()
+        readSnapshot(sessionId, { summary = RecordingDetails(it.sampleCount) }) { summary.add(it) }
+        return summary
+    }
+
+    internal suspend fun writeCsv(sessionId: Long, writer: Appendable): Boolean {
+        var label = ""
+        return readSnapshot(sessionId, { session ->
+            label = session.label
+            writer.appendLine("receivedAtMs,deviceTimestampMs,sequence,sessionLabel,eventTag,eventMarkerId,wouldTriggerAlarm,alarmTriggerSource,ax,ay,az,totalAccG,linearAccG,jerkGps,gx,gy,gz,totalGyroDps,roll,pitch,yaw,battery,batteryValid,imuHealthy,calibrated,detectorStage,confidence,impactPeakG,orientationChangeDeg,preImpactMotion,postImpactGyroRms,rejection")
+        }) { r ->
+            val wouldTrigger = !r.alarmTriggered.isNullOrBlank()
+            writer.appendLine(listOf(
+                r.receivedAtMs, r.deviceTimestampMs, r.sequence,
+                label, r.eventTag, r.eventMarkerId,
+                wouldTrigger, r.alarmTriggered,
+                r.ax, r.ay, r.az, r.accelerationG, r.linearAccG, r.jerkGps,
+                r.gx, r.gy, r.gz, r.angularSpeedDps,
+                r.roll, r.pitch, r.yaw, r.batteryPercent, r.batteryValid,
+                r.imuHealthy, r.calibrated, r.detectorStage, r.detectorConfidence,
+                r.impactPeakG, r.orientationChangeDeg, r.preImpactMotion, r.postImpactGyroRms,
+                r.rejection
+            ).joinToString(",") { csv(it) })
+        }
+    }
+
+    suspend fun createCsvShareIntent(sessionId: Long): Intent? = withContext(Dispatchers.IO) {
+        val context = getContext()
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val file = File.createTempFile("helmetguard-$sessionId-", ".csv", exportDir)
+        var completed = false
+        try {
+            completed = file.bufferedWriter().use { writeCsv(sessionId, it) }
+            if (!completed) return@withContext null
+        } finally {
+            if (!completed) file.delete()
         }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
         Intent(Intent.ACTION_SEND).apply {
             type = "text/csv"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "HelmetGuard 实验参数 ${session.label}")
+            putExtra(Intent.EXTRA_SUBJECT, "HelmetGuard 实验参数 $sessionId")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }
 
-    private suspend fun flush() = mutex.withLock { flushLocked() }
-
     private suspend fun flushLocked() {
         if (pending.isEmpty()) return
+        val id = checkNotNull(_state.value.activeSessionId)
         val batch = pending.toList()
-        dao.insertSamples(batch)
+        try {
+            commit {
+                dao.insertSamples(batch)
+                dao.updateCount(id, _state.value.sampleCount)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (failures == 0) warn("参数记录写入失败，保留缓冲并自动重试")
+            failures = (failures + 1).coerceAtMost(5)
+            throw error
+        }
         pending.clear()
-        _state.value.activeSessionId?.let { dao.updateCount(it, _state.value.sampleCount) }
+        failures = 0
     }
+
+    private companion object { const val MAX_PENDING = 6000 }
 
     private fun buildEventSummary(markers: List<EventMarkerSummary>, suppressedAlerts: Int = 0): String {
         val parts = mutableListOf<String>()
+        if (dropped > 0) parts += "未保存样本×$dropped"
         if (suppressedAlerts > 0) parts += "触发报警×$suppressedAlerts"
         val completed = markers.filter { !it.pendingForward || it.frameCount > 0 }.ifEmpty { markers }
         if (completed.isNotEmpty()) {
@@ -373,7 +531,7 @@ class TelemetryRecorder(
     private fun csv(value: Any?): String {
         if (value == null) return ""
         val text = value.toString()
-        return if (text.any { it == ',' || it == '"' || it == '\n' }) "\"${text.replace("\"", "\"\"")}\"" else text
+        return if (text.any { it == ',' || it == '"' || it == '\n' || it == '\r' }) "\"${text.replace("\"", "\"\"")}\"" else text
     }
 
     private fun TelemetrySessionEntity.toDomain() = RecordingSession(

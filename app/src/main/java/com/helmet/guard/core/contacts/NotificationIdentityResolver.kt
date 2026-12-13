@@ -11,14 +11,19 @@ import com.helmet.guard.domain.NotificationEvent
 
 /** Local-only lookup. No number, name, notification body or contact cursor is persisted. */
 class NotificationIdentityResolver(private val context: Context) {
-    fun resolve(event: NotificationEvent, personUri: String? = null, personName: String? = null): NotificationEvent {
+    fun canReadContacts(): Boolean = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) ==
+        PackageManager.PERMISSION_GRANTED
+
+    fun resolve(
+        event: NotificationEvent, personUri: String? = null, personName: String? = null,
+        allowedAtReceipt: Boolean = canReadContacts()
+    ): NotificationEvent {
         if (event.source !in setOf(AnnouncementSource.SMS, AnnouncementSource.CALL)) return event
         val candidates = listOfNotNull(personName, event.title).map { it.trim() }
         val number = personUri?.takeIf { it.startsWith("tel:") }?.let { Uri.decode(it.removePrefix("tel:")) }
             ?: candidates.firstOrNull { it.matches(Regex("[+\\d ()-]{3,26}")) && it.count(Char::isDigit) >= 3 }
-        val contactsAllowed = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
         var contact: String? = null
-        if (contactsAllowed) {
+        if (allowedAtReceipt && canReadContacts()) {
             contact = runCatching {
                 when {
                     number != null -> lookupPhone(number)

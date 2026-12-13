@@ -101,8 +101,11 @@ class AppGraph(context: Context) {
     val database = GuardDatabase.create(appContext)
     val diagnostics = DiagnosticLogger(database.logs())
     val preferences = GuardPreferences(appContext)
-    val announcementSettings = AnnouncementSettingsState(preferences)
-    val announcements = AnnouncementRepository()
+    val announcements = AnnouncementRepository {
+        androidx.core.content.ContextCompat.checkSelfPermission(appContext, android.Manifest.permission.READ_CONTACTS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+    val announcementSettings = AnnouncementSettingsState(preferences, announcements)
     val ble = HelmetBleClient(appContext)
     val diagnosticExporter = DiagnosticExporter(appContext, database.logs(), diagnostics) {
         val connection = ble.state.value
@@ -153,7 +156,7 @@ class AppGraph(context: Context) {
     val callSessions = CallSessionCoordinator(announcements) { announcementSettings.state.value.profile() }
     val location = NativeLocationProvider(appContext)
     val sms = SmsPipeline(appContext, database)
-    val recorder = TelemetryRecorder(appContext, database.telemetry())
+    val recorder = TelemetryRecorder(appContext, database)
     val reliability = DeviceReliabilityCenter(appContext)
     val updater = AppUpdateManager(appContext)
     val runtime = RuntimeStore()

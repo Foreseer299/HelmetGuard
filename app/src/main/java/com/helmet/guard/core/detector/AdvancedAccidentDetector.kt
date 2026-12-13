@@ -35,16 +35,33 @@ class AdvancedAccidentDetector(
         val baselinePitch: Float,
         val preMotion: Float,
         val samples: MutableList<TelemetrySample>,
+        val preImpactFreeFallMs: Long,
         var preliminaryScore: Float = 0f,
         var dropSuspected: Boolean = false,
         var features: DetectionFeatures = DetectionFeatures()
     )
 
     private val preWindow = ArrayDeque<TelemetrySample>()
-    private val stillWindow = ArrayDeque<TelemetrySample>()
+    // Rolling a fixed number of frames loses the start time at high sample rates.
+    private class Stillness(val startMs: Long) {
+        var count = 0
+        var mean = 0.0
+        var m2 = 0.0
+        var gyroSquares = 0.0
+        fun add(sample: TelemetrySample) {
+            val acceleration = sample.accelerationG.toDouble()
+            val delta = acceleration - mean
+            count++
+            mean += delta / count
+            m2 += delta * (acceleration - mean)
+            val gyro = sample.angularSpeedDps.toDouble()
+            gyroSquares += gyro * gyro
+        }
+    }
+    private var stillWindow: Stillness? = null
     private var context: CandidateContext? = null
     private var stage = DetectorStage.IDLE
-    private var lastElapsedMs = 0L
+    private var lastElapsedMs: Long? = null
     private var lastRejection: RejectionReason? = null
     private var snapshot = DetectorSnapshot()
 
@@ -57,16 +74,21 @@ class AdvancedAccidentDetector(
     @Synchronized
     fun process(sample: TelemetrySample, isSimulation: Boolean = false): DetectorResult {
         val now = sample.receivedElapsedMs
-        if (lastElapsedMs > 0 && (now < lastElapsedMs || now - lastElapsedMs > config.maximumSampleGapMs)) {
-            reset(RejectionReason.STALE_DATA)
-        }
-        lastElapsedMs = now
-
-        if (!sample.imuHealthy || !sample.calibrated) {
+        if (stage == DetectorStage.COOLDOWN) return DetectorResult(snapshot)
+        if (!sample.imuHealthy || !sample.calibrated || !sample.hasFiniteImu()) {
             reset()
-            snapshot = snapshot.copy(label = if (!sample.imuHealthy) "传感器异常，暂停检测" else "等待传感器校准")
+            snapshot = snapshot.copy(label = if (sample.imuHealthy && !sample.calibrated) "等待传感器校准" else "传感器异常，暂停检测")
             return DetectorResult(snapshot)
         }
+        val previous = lastElapsedMs
+        if (now < 0L || (previous != null && now < previous)) {
+            reset(RejectionReason.STALE_DATA)
+            return DetectorResult(snapshot)
+        }
+        if (now == previous) return DetectorResult(snapshot)
+        if (previous != null && now - previous > config.maximumSampleGapMs) reset(RejectionReason.STALE_DATA)
+        lastElapsedMs = now
+
         val result = when (stage) {
             DetectorStage.IDLE -> processIdle(sample)
             DetectorStage.CANDIDATE, DetectorStage.OBSERVING -> processObservation(sample)
@@ -87,13 +109,15 @@ class AdvancedAccidentDetector(
     fun reset(reason: RejectionReason? = null) {
         stage = DetectorStage.IDLE
         context = null
-        stillWindow.clear()
-        if (reason != null) lastRejection = reason
+        stillWindow = null
+        preWindow.clear()
+        lastElapsedMs = null
+        lastRejection = reason
         snapshot = DetectorSnapshot(
             stage = DetectorStage.IDLE,
             confidence = 0f,
             label = reason?.toDisplayText() ?: "正常监测",
-            lastRejection = reason ?: lastRejection
+            lastRejection = reason
         )
     }
 
@@ -122,7 +146,8 @@ class AdvancedAccidentDetector(
             baselineRoll = baselineRoll,
             baselinePitch = baselinePitch,
             preMotion = preMotion,
-            samples = mutableListOf(sample)
+            samples = mutableListOf(sample),
+            preImpactFreeFallMs = longestDuration(baseline) { it.accelerationG <= config.freeFallThresholdG }
         )
         stage = DetectorStage.OBSERVING
         val initialConfidence = normalized(sample.accelerationG, config.impactThresholdG, config.hardImpactThresholdG) * 0.3f
@@ -160,8 +185,7 @@ class AdvancedAccidentDetector(
 
         ctx.dropSuspected = features.preImpactMotionScore <= config.helmetDropPreMotionMax &&
             features.freeFallDurationMs >= config.minimumFreeFallMs
-        stillWindow.clear()
-        stillWindow += sample
+        stillWindow = Stillness(sample.receivedElapsedMs).also { it.add(sample) }
         stage = DetectorStage.VERIFYING_STILLNESS
         snapshot = DetectorSnapshot(stage, score, "正在确认碰撞后状态", features, lastRejection)
         return DetectorResult(snapshot)
@@ -169,21 +193,23 @@ class AdvancedAccidentDetector(
 
     private fun processStillness(sample: TelemetrySample, isSimulation: Boolean): DetectorResult {
         val ctx = context ?: return DetectorResult(snapshot).also { reset() }
-        stillWindow += sample
-        while (stillWindow.size > 300) stillWindow.removeFirst()
-        val elapsed = sample.receivedElapsedMs - (stillWindow.firstOrNull()?.receivedElapsedMs ?: sample.receivedElapsedMs)
-        val accVariance = variance(stillWindow.map { it.accelerationG })
-        val gyroRms = rms(stillWindow.map { it.angularSpeedDps })
+        val window = checkNotNull(stillWindow)
+        window.add(sample)
+        val elapsed = sample.receivedElapsedMs - window.startMs
+        val accVariance = (window.m2 / window.count).coerceIn(0.0, Float.MAX_VALUE.toDouble()).toFloat()
+        val gyroRms = sqrt(window.gyroSquares / window.count).toFloat()
         val features = ctx.features.copy(
             postImpactAccVariance = accVariance,
             postImpactGyroRms = gyroRms,
-            sampleCount = ctx.features.sampleCount + stillWindow.size
+            sampleCount = ctx.features.sampleCount + window.count - 1
         )
         val still = accVariance <= config.stillAccVarianceMax && gyroRms <= config.stillGyroRmsMax
         val liveConfidence = (ctx.preliminaryScore + if (still) 0.18f else 0f).coerceIn(0f, 1f)
         snapshot = DetectorSnapshot(stage, liveConfidence, "正在确认骑手活动", features, lastRejection)
         if (elapsed < config.stillnessWindowMs) return DetectorResult(snapshot)
 
+        // Brief free fall is evidence. A whole verification window of zeros is not rest.
+        if (window.mean == 0.0) return reject(RejectionReason.STALE_DATA)
         val exactStillness = accVariance < config.stillAccVarianceMax * 0.22f &&
             gyroRms < config.stillGyroRmsMax * 0.22f
         if (ctx.dropSuspected && exactStillness && features.peakAccelerationG < config.hardImpactThresholdG) {
@@ -216,7 +242,7 @@ class AdvancedAccidentDetector(
         lastRejection = reason
         stage = DetectorStage.IDLE
         context = null
-        stillWindow.clear()
+        stillWindow = null
         snapshot = DetectorSnapshot(DetectorStage.IDLE, 0f, reason.toDisplayText(), features, reason)
         return DetectorResult(snapshot)
     }
@@ -228,8 +254,7 @@ class AdvancedAccidentDetector(
         val orientation = samples.maxOfOrNull {
             max(angleDistance(it.roll, ctx.baselineRoll), angleDistance(it.pitch, ctx.baselinePitch))
         } ?: 0f
-        val freeFallSamples = (preWindow.toList().takeLast(50) + samples).sortedBy { it.receivedElapsedMs }
-        val freeFallMs = longestDuration(freeFallSamples) { it.accelerationG <= config.freeFallThresholdG }
+        val freeFallMs = max(ctx.preImpactFreeFallMs, longestDuration(samples) { it.accelerationG <= config.freeFallThresholdG })
         return DetectionFeatures(
             peakAccelerationG = peakAcc,
             peakAngularSpeedDps = peakGyro,
@@ -291,11 +316,17 @@ class AdvancedAccidentDetector(
     }
 
     private fun angleDistance(a: Float, b: Float): Float {
-        val delta = abs(a - b) % 360f
+        val delta = (abs(a.toDouble() - b.toDouble()) % 360.0).toFloat()
         return min(delta, 360f - delta)
     }
 
-    private fun circularMean(values: List<Float>): Float = if (values.isEmpty()) Float.NaN else values.average().toFloat()
+    private fun circularMean(values: List<Float>): Float {
+        if (values.isEmpty()) return Float.NaN
+        val x = values.sumOf { kotlin.math.cos(Math.toRadians(it.toDouble())) }
+        val y = values.sumOf { kotlin.math.sin(Math.toRadians(it.toDouble())) }
+        if (x * x + y * y < 1e-12) return Float.NaN
+        return Math.toDegrees(kotlin.math.atan2(y, x)).toFloat()
+    }
 
     private fun RejectionReason.toDisplayText(): String = when (this) {
         RejectionReason.SPEED_BUMP_LIKELY -> "已识别为减速带/垂直颠簸"
@@ -306,3 +337,7 @@ class AdvancedAccidentDetector(
         RejectionReason.LOW_SCORE -> "综合置信度不足，已排除"
     }
 }
+
+
+internal fun TelemetrySample.hasFiniteImu(): Boolean =
+    accelerationG.isFinite() && angularSpeedDps.isFinite() && roll.isFinite() && pitch.isFinite() && yaw.isFinite()

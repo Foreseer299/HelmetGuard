@@ -31,6 +31,19 @@ data class RawNotificationInput(
     val isOngoing: Boolean
 )
 
+/** A MessagingStyle summary can describe a different sender. Never reuse its body or title. */
+internal fun RawNotificationInput.latestOnly(sender: String?, body: String?) = copy(
+    title = sender,
+    // Preserve privacy signals without making the conversation title a contact candidate.
+    text = when {
+        AnnouncementPolicy.isVerification(title.orEmpty()) -> "验证码"
+        NotificationNormalizer.isHidden(title.orEmpty()) -> null
+        else -> body
+    },
+    bigText = null,
+    textLines = emptyList()
+)
+
 data class NotificationSourceConfig(
     val smsPackages: Set<String> = emptySet(),
     val callPackages: Set<String> = emptySet(),
@@ -38,7 +51,17 @@ data class NotificationSourceConfig(
     val ownPackages: Set<String> = setOf("com.helmet.guard", "com.helmet.guard.debug")
 )
 
+internal fun NotificationSourceConfig.authorizes(source: AnnouncementSource, packageName: String): Boolean =
+    packageName !in ownPackages && when (source) {
+        AnnouncementSource.SMS -> packageName in smsPackages
+        AnnouncementSource.CALL -> packageName in callPackages
+        AnnouncementSource.RIDER_APP -> packageName in riderPackages
+        AnnouncementSource.UNKNOWN -> false
+    }
+
 object NotificationNormalizer {
+    private val hidden = Regex("内容已隐藏|敏感通知|content hidden|sensitive notification", RegexOption.IGNORE_CASE)
+    internal fun isHidden(value: String) = hidden.containsMatchIn(value)
     private val whitespace = Regex("\\s+")
     private val orderId = Regex("(?:订单|任务|单号|订单号|任务号)\\s*[：:#号]?\\s*([A-Za-z0-9][A-Za-z0-9_-]{4,31})", RegexOption.IGNORE_CASE)
 
@@ -76,7 +99,8 @@ object NotificationNormalizer {
             isOngoing = raw.isOngoing,
             source = source,
             businessKey = businessKey,
-            bodyReadable = text.isNotBlank() && !Regex("内容已隐藏|敏感通知|content hidden|sensitive notification", RegexOption.IGNORE_CASE).containsMatchIn(text)
+            bodyReadable = text.isNotBlank() && !hidden.containsMatchIn(title) && bodyCandidates.none(hidden::containsMatchIn) &&
+                bodyCandidates.none(AnnouncementPolicy::isVerification)
         )
     }
 
@@ -92,6 +116,11 @@ object AnnouncementPolicy {
     private val phoneNumber = Regex("(?<!\\d)(?:\\+?86[- ]?)?1[3-9]\\d{9}(?!\\d)")
     private val longNumber = Regex("(?<!\\d)\\d{6,}(?!\\d)")
     private val verification = Regex("(?:验证码|校验码|动态码|verification|otp)[^0-9]{0,8}[0-9]{4,8}", RegexOption.IGNORE_CASE)
+    private val sensitiveCode = Regex(
+        "验证码|校验码|动态码|动态密码|一次性密码|verification code|\\botp\\b|one[ -]?time (?:pass(?:word|code)|code)|security code",
+        RegexOption.IGNORE_CASE
+    )
+    internal fun isVerification(value: String) = verification.containsMatchIn(value) || sensitiveCode.containsMatchIn(value)
     private val orderIdentifier = Regex("((?:订单|任务|单号|订单号|任务号)\\s*[：:#号]?\\s*)([A-Za-z0-9][A-Za-z0-9_-]{4,31})", RegexOption.IGNORE_CASE)
     private val riderIncome = Regex("(预计收入|预计可得|配送费|跑腿费|本单收入|奖励|补贴)\\s*[：:]?\\s*(?:[¥￥]\\s*)?(\\d+(?:\\.\\d{1,2})?)\\s*(?:元|块钱?)?", RegexOption.IGNORE_CASE)
     private val anyAmount = Regex("(?:[¥￥]\\s*\\d+(?:\\.\\d{1,2})?|(?:人民币|RMB)\\s*\\d+(?:\\.\\d{1,2})?|\\d+(?:\\.\\d{1,2})?\\s*(?:元|块钱?))", RegexOption.IGNORE_CASE)
@@ -139,7 +168,7 @@ object AnnouncementPolicy {
             RiderEventCategory.IMPORTANT_CONTACT -> AnnouncementPriority.IMPORTANT
             else -> AnnouncementPriority.NORMAL
         }
-        val sensitive = verification.containsMatchIn(combined) || Regex("验证码|校验码|动态码|verification code|\\botp\\b", RegexOption.IGNORE_CASE).containsMatchIn(combined)
+        val sensitive = isVerification(combined)
         if (sensitive && !profile.announceVerificationCodePresence) return filtered("VERIFICATION_CODE_MUTED")
 
         val redacted = redact(combined, event.source, profile, sensitive)
@@ -169,7 +198,8 @@ object AnnouncementPolicy {
                 createdElapsedMs = event.receivedElapsedMs,
                 expiresAtElapsedMs = event.receivedElapsedMs + expiry,
                 fingerprint = fingerprint,
-                sourcePackage = event.packageName
+                sourcePackage = event.packageName,
+                requiresContacts = event.senderContactMatched
             )
         )
     }
@@ -222,7 +252,7 @@ object AnnouncementPolicy {
     ): String {
         if (category == RiderEventCategory.SMS_MESSAGE) {
             if (profile.smsSpeechMode == CommunicationSpeechMode.NOTICE) return "收到短信"
-            val sender = event.senderLabel?.takeIf { it.isNotBlank() }
+            val sender = event.senderLabel?.takeIf { it.isNotBlank() && !isVerification(it) && it.count(Char::isDigit) < 5 }
             val prefix = sender?.let { "${safeSlice(it, 18)}发来短信" } ?: "未知来源短信"
             if (profile.smsSpeechMode != CommunicationSpeechMode.CONTACT_BODY || !event.senderContactMatched || !event.bodyReadable || sensitive) return prefix
             val body = redact(event.text, event.source, profile, false)
@@ -230,8 +260,8 @@ object AnnouncementPolicy {
         }
         if (category == RiderEventCategory.INCOMING_CALL) {
             if (profile.callSpeechMode == CommunicationSpeechMode.NOTICE) return "有来电"
-            val identity = event.senderLabel ?: event.title.takeIf {
-                it.isNotBlank() && !it.contains("电话") && !it.contains("来电") && !it.contains(Regex("\\d{5,}"))
+            val identity = (event.senderLabel ?: event.title).takeIf {
+                !sensitive && !isVerification(it) && it.isNotBlank() && !it.contains("电话") && !it.contains("来电") && it.count(Char::isDigit) < 5
             }
             return identity?.let { "${safeSlice(it, 18)}来电" } ?: "有来电"
         }

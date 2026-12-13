@@ -7,6 +7,9 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.helmet.guard.BuildConfig
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -51,6 +54,7 @@ class AppUpdateManager(private val context: Context) {
 
     private var dismissedVersionInSession: String? = null
     private var downloadJob: Job? = null
+    private val work = UpdateWork()
 
     companion object {
         const val DEFAULT_DOMAIN_FEED = "https://helmetguard.seersgarden.top/update/latest.json"
@@ -84,9 +88,13 @@ class AppUpdateManager(private val context: Context) {
         manual: Boolean = false,
         onResultMessage: ((String) -> Unit)? = null
     ) {
-        val current = _state.value
-        if (current is UpdateUiState.Checking || current is UpdateUiState.Downloading) return
-        if (manual) _state.value = UpdateUiState.Checking
+        val request = synchronized(work) {
+            val current = _state.value
+            if (current is UpdateUiState.Checking || current is UpdateUiState.Downloading ||
+                current is UpdateUiState.ReadyToInstall) return
+            if (manual) _state.value = UpdateUiState.Checking
+            work.next()
+        }
         scope.launch {
             val candidates = mutableListOf<ReleaseUpdateInfo>()
             val feeds = buildList {
@@ -100,98 +108,108 @@ class AppUpdateManager(private val context: Context) {
             }
             runCatching { fetchGitHubLatest() }.getOrNull()?.let { candidates += it }
 
-            if (candidates.isEmpty()) {
-                if (manual) {
-                    _state.value = UpdateUiState.Idle
-                    onResultMessage?.invoke("检查更新失败，请确认手机已联网后重试")
+            work.publish(request) {
+                if (candidates.isEmpty()) {
+                    if (manual) {
+                        _state.value = UpdateUiState.Idle
+                        onResultMessage?.invoke("检查更新失败，请确认手机已联网后重试")
+                    }
+                    return@publish
                 }
-                return@launch
-            }
 
-            // Pick the highest version among reachable sources, preferring domain feed URLs when tied.
-            val best = candidates.sortedWith { a, b ->
-                when {
-                    isRemoteNewer(a.versionName, a.versionCode, b.versionName, b.versionCode) -> -1
-                    isRemoteNewer(b.versionName, b.versionCode, a.versionName, a.versionCode) -> 1
-                    else -> 0
-                }
-            }.first()
+                // Pick the highest version among reachable sources, preferring domain feed URLs when tied.
+                val best = candidates.sortedWith { a, b ->
+                    when {
+                        isRemoteNewer(a.versionName, a.versionCode, b.versionName, b.versionCode) -> -1
+                        isRemoteNewer(b.versionName, b.versionCode, a.versionName, a.versionCode) -> 1
+                        else -> 0
+                    }
+                }.first()
 
-            if (isRemoteNewer(best.versionName, best.versionCode)) {
-                if (!manual && dismissedVersionInSession == best.versionName) {
+                if (isRemoteNewer(best.versionName, best.versionCode)) {
+                    if (!manual && dismissedVersionInSession == best.versionName) {
+                        _state.value = UpdateUiState.Idle
+                        return@publish
+                    }
+                    // Merge APK URLs across matching versions so domain + GitHub act as mutual fallbacks.
+                    val mergedUrls = candidates
+                        .filter { it.versionName.removePrefix("v") == best.versionName.removePrefix("v") }
+                        .flatMap { it.apkUrls }
+                        .distinct()
+                    _state.value = UpdateUiState.Available(best.copy(apkUrls = mergedUrls.ifEmpty { best.apkUrls }))
+                } else {
                     _state.value = UpdateUiState.Idle
-                    return@launch
-                }
-                // Merge APK URLs across matching versions so domain + GitHub act as mutual fallbacks.
-                val mergedUrls = candidates
-                    .filter { it.versionName.removePrefix("v") == best.versionName.removePrefix("v") }
-                    .flatMap { it.apkUrls }
-                    .distinct()
-                _state.value = UpdateUiState.Available(best.copy(apkUrls = mergedUrls.ifEmpty { best.apkUrls }))
-            } else {
-                _state.value = UpdateUiState.Idle
-                if (manual) {
-                    onResultMessage?.invoke("当前已是最新版本（v${BuildConfig.VERSION_NAME}）")
+                    if (manual) {
+                        onResultMessage?.invoke("当前已是最新版本（v${BuildConfig.VERSION_NAME}）")
+                    }
                 }
             }
         }
     }
 
-    fun dismissForSession() {
+    fun dismissForSession() = synchronized(work) {
         val cur = _state.value
         if (cur is UpdateUiState.Available) dismissedVersionInSession = cur.info.versionName
-        if (cur !is UpdateUiState.Downloading) _state.value = UpdateUiState.Idle
+        if (cur !is UpdateUiState.Downloading) {
+            work.next()
+            _state.value = UpdateUiState.Idle
+        }
     }
 
-    fun cancelDownload() {
+    fun cancelDownload() = synchronized(work) {
+        work.next()
         downloadJob?.cancel()
         downloadJob = null
         _state.value = UpdateUiState.Idle
     }
 
-    fun downloadAndInstall(info: ReleaseUpdateInfo) {
-        if (_state.value is UpdateUiState.Downloading) return
+    fun downloadAndInstall(info: ReleaseUpdateInfo) = synchronized(work) {
+        if (_state.value is UpdateUiState.Downloading) return@synchronized
+        val request = work.next()
+        _state.value = UpdateUiState.Downloading(info, 0, 0f, info.sizeBytes?.let { it / 1_048_576f })
         downloadJob = scope.launch {
-            val updatesDir = File(context.cacheDir, "updates").apply {
-                mkdirs()
-                listFiles()?.forEach { old -> runCatching { old.delete() } }
-            }
-            val targetFile = File(updatesDir, "HelmetGuard-${info.versionName.removePrefix("v")}.apk")
-            var lastError = "下载失败"
-
-            for (apkUrl in info.apkUrls) {
-                try {
-                    _state.value = UpdateUiState.Downloading(info, 0, 0f, info.sizeBytes?.let { it / 1_048_576f })
-                    downloadFileWithProgress(apkUrl, targetFile, info)
-                    if (!info.sha256.isNullOrBlank()) {
-                        val actualHash = sha256Hex(targetFile)
-                        if (!actualHash.equals(info.sha256.trim(), ignoreCase = true)) {
-                            targetFile.delete()
-                            lastError = "安装包校验不匹配，已拦截损坏文件"
-                            continue
+            work.transfer(request) {
+                val dir = File(context.cacheDir, "updates")
+                var lastError = "下载失败"
+                for (url in info.apkUrls) {
+                    currentCoroutineContext().ensureActive()
+                    try {
+                        dir.mkdirs()
+                        withUpdateFile(dir) { target ->
+                            downloadFileWithProgress(url, target, info, request)
+                            if (!info.sha256.isNullOrBlank()) {
+                                check(sha256Hex(target).equals(info.sha256.trim(), ignoreCase = true)) {
+                                    "安装包校验不匹配"
+                                }
+                            }
+                            currentCoroutineContext().ensureActive()
+                            val permitted = context.packageManager.canRequestPackageInstalls()
+                            val ready = UpdateUiState.ReadyToInstall(info, target, !permitted)
+                            val published = work.publish(request) { _state.value = ready }
+                            if (published && permitted) {
+                                withContext(Dispatchers.Main) {
+                                    work.publish(request) {
+                                        if (_state.value === ready) launchPackageInstaller(target)
+                                    }
+                                }
+                            }
+                            published
                         }
+                        return@transfer
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        lastError = if (error is IllegalStateException) error.message ?: "下载失败" else "网络或存储异常"
                     }
-                    val canInstall = context.packageManager.canRequestPackageInstalls()
-                    _state.value = UpdateUiState.ReadyToInstall(info, targetFile, needsInstallPermission = !canInstall)
-                    if (canInstall) {
-                        withContext(Dispatchers.Main) { launchPackageInstaller(targetFile) }
-                    }
-                    return@launch
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    targetFile.delete()
-                    throw cancelled
-                } catch (e: Exception) {
-                    targetFile.delete()
-                    lastError = e.message ?: "网络连接中断"
                 }
+                work.publish(request) { _state.value = UpdateUiState.Error("更新包下载未完成：$lastError", info) }
             }
-            _state.value = UpdateUiState.Error("更新包下载未完成：$lastError", info)
         }
     }
 
-    fun resumePendingInstallIfPermitted() {
-        val current = _state.value as? UpdateUiState.ReadyToInstall ?: return
-        if (current.apkFile.exists() && context.packageManager.canRequestPackageInstalls()) {
+    fun resumePendingInstallIfPermitted() = synchronized(work) {
+        val current = _state.value as? UpdateUiState.ReadyToInstall ?: return@synchronized
+        if (current.needsInstallPermission && current.apkFile.exists() && context.packageManager.canRequestPackageInstalls()) {
             _state.value = UpdateUiState.Idle
             launchPackageInstaller(current.apkFile)
         }
@@ -289,49 +307,41 @@ class AppUpdateManager(private val context: Context) {
         }
     }
 
-    private fun downloadFileWithProgress(url: String, dest: File, info: ReleaseUpdateInfo) {
-        var currentUrl = url
-        var redirects = 0
-        while (redirects < 6) {
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+    private suspend fun downloadFileWithProgress(url: String, dest: File, info: ReleaseUpdateInfo, request: Long) {
+        var currentUrl = URL(url)
+        repeat(6) {
+            currentCoroutineContext().ensureActive()
+            val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 20_000
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "HelmetGuard-Android/${BuildConfig.VERSION_NAME}")
             }
-            val code = conn.responseCode
-            if (code in listOf(301, 302, 303, 307, 308)) {
-                val loc = conn.getHeaderField("Location") ?: error("重定向缺失")
-                currentUrl = URL(URL(currentUrl), loc).toString()
-                conn.disconnect()
-                redirects++
-                continue
-            }
             try {
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    currentUrl = URL(currentUrl, conn.getHeaderField("Location") ?: error("重定向缺失"))
+                    return@repeat
+                }
                 if (code !in 200..299) error("HTTP $code")
                 val total = conn.contentLengthLong.takeIf { it > 0 } ?: info.sizeBytes
                 val totalMb = total?.let { it / 1_048_576f }
-                var downloaded = 0L
                 var lastEmitMs = 0L
                 conn.inputStream.buffered(32 * 1024).use { input ->
                     dest.outputStream().buffered(32 * 1024).use { output ->
-                        val buf = ByteArray(32 * 1024)
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read < 0) break
-                            output.write(buf, 0, read)
-                            downloaded += read
+                        copyUpdate(input, output, total) { downloaded ->
                             val now = System.currentTimeMillis()
                             if (now - lastEmitMs >= 120) {
                                 lastEmitMs = now
                                 val pct = if (total != null && total > 0) ((downloaded * 100L) / total).toInt().coerceIn(0, 99) else 0
-                                _state.value = UpdateUiState.Downloading(info, pct, downloaded / 1_048_576f, totalMb)
+                                work.publish(request) {
+                                    _state.value = UpdateUiState.Downloading(info, pct, downloaded / 1_048_576f, totalMb)
+                                }
                             }
                         }
                     }
                 }
-                _state.value = UpdateUiState.Downloading(info, 100, downloaded / 1_048_576f, totalMb)
                 return
             } finally {
                 conn.disconnect()
@@ -340,11 +350,12 @@ class AppUpdateManager(private val context: Context) {
         error("重定向次数过多")
     }
 
-    private fun sha256Hex(file: File): String {
+    private suspend fun sha256Hex(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().buffered(64 * 1024).use { input ->
             val buf = ByteArray(64 * 1024)
             while (true) {
+                currentCoroutineContext().ensureActive()
                 val n = input.read(buf)
                 if (n < 0) break
                 digest.update(buf, 0, n)

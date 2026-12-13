@@ -3,7 +3,8 @@ package com.helmet.guard.core.audio
 import android.content.Context
 import android.os.Build
 import java.lang.reflect.Method
-import kotlin.math.roundToInt
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Optional ARM64 in-app fallback. Reflection keeps normal source/test builds independent of the
@@ -25,18 +26,26 @@ class EmbeddedSherpaTtsSynthesizer(context: Context) {
             assetExists("$modelRoot/tokens.txt") &&
             runCatching { Class.forName("com.k2fsa.sherpa.onnx.OfflineTts") }.isSuccess
 
-    fun synthesize(text: String, speechRate: Float, targetRateHz: Int): ShortArray = synchronized(lock) {
-        check(!closed) { "Embedded TTS provider is shut down" }
-        check(isBundledAndSupported()) { "Embedded offline TTS is not bundled for this ABI" }
-        val active = engine ?: createEngine().also { engine = it }
-        val generated = requireNotNull(generateMethod).invoke(active, text, 0, speechRate.coerceIn(.6f, 1.5f))
-        val generatedClass = generated.javaClass
-        val samples = generatedClass.getMethod("getSamples").invoke(generated) as FloatArray
-        val sourceRate = generatedClass.getMethod("getSampleRate").invoke(generated) as Int
-        val pcm = ShortArray(samples.size) { index ->
-            (samples[index].coerceIn(-1f, 1f) * Short.MAX_VALUE).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+    suspend fun synthesize(text: String, speechRate: Float, targetRateHz: Int): ShortArray {
+        val context = currentCoroutineContext()
+        return synchronized(lock) {
+            context.ensureActive()
+            check(!closed) { "Embedded TTS provider is shut down" }
+            check(isBundledAndSupported()) { "Embedded offline TTS is not bundled for this ABI" }
+            val active = engine ?: createEngine().also { engine = it }
+            context.ensureActive()
+            check(!closed && speechRate.isFinite())
+            val generated = requireNotNull(generateMethod).invoke(active, text, 0, speechRate.coerceIn(.6f, 1.5f))
+            context.ensureActive()
+            check(!closed)
+            val generatedClass = generated.javaClass
+            val samples = generatedClass.getMethod("getSamples").invoke(generated) as FloatArray
+            val sourceRate = generatedClass.getMethod("getSampleRate").invoke(generated) as Int
+            sherpaPcm(samples, sourceRate, targetRateHz) {
+                context.ensureActive()
+                check(!closed)
+            }
         }
-        PcmResampler.monoToRate(pcm, sourceRate, targetRateHz)
     }
 
     fun shutdown() {

@@ -133,6 +133,7 @@ object GuardNotifications {
     private fun action(context: Context, action: String, eventId: Long?): PendingIntent {
         val intent = Intent(context, AlertActionReceiver::class.java).apply {
             this.action = action
+            if (eventId != null) data = android.net.Uri.parse("helmetguard://incident/$eventId")
             putExtra(HelmetGuardService.EXTRA_EVENT_ID, eventId ?: -1L)
         }
         return PendingIntent.getBroadcast(

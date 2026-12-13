@@ -9,6 +9,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.telecom.TelecomManager
 import com.helmet.guard.appGraph
+import com.helmet.guard.domain.AnnouncementSource
 import com.helmet.guard.core.contacts.NotificationIdentityResolver
 import kotlinx.coroutines.*
 import java.util.concurrent.ConcurrentHashMap
@@ -27,6 +28,7 @@ class HelmetNotificationListener : NotificationListenerService() {
         connected.value = false
         synchronized(revisions) {
             revisions.clear()
+            appGraph.announcements.clear()
             submittedCalls.clear().forEach { appGraph.announcements.revoke(it) }
         }
         appGraph.diagnostics.log("listener", "notification_listener", "LIFECYCLE", "DESTROYED")
@@ -38,6 +40,7 @@ class HelmetNotificationListener : NotificationListenerService() {
                 // SMS may auto-clear while contact resolution is still running. Its event remains
                 // useful; only a removed call invalidates pending identity work immediately.
                 if (sbn.notification.category == Notification.CATEGORY_CALL) revisions.remove(key)
+                appGraph.callSessions.removePendingIdentity(key)
                 submittedCalls.remove(key)?.let { appGraph.announcements.revoke(it) }
             }
         }
@@ -51,6 +54,7 @@ class HelmetNotificationListener : NotificationListenerService() {
         connected.value = false; super.onListenerDisconnected()
         synchronized(revisions) {
             revisions.clear()
+            appGraph.announcements.clear()
             submittedCalls.clear().forEach { appGraph.announcements.revoke(it) }
         }
         appGraph.diagnostics.log("listener", "notification_listener", "LIFECYCLE", "DISCONNECTED")
@@ -59,13 +63,22 @@ class HelmetNotificationListener : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val item = sbn ?: return
         val notification = item.notification ?: return
+        val repository = appGraph.announcements
+        val startedEpoch = repository.captureEpoch() ?: return
+        val settings = appGraph.announcementSettings.state.value
+        val callGeneration = appGraph.callSessions.identityGeneration
+        val resolver = NotificationIdentityResolver(this)
+        val allowedAtReceipt = resolver.canReadContacts()
+        if (!settings.enabled) return
         val ranking = Ranking()
         val importance = if (currentRanking.getRanking(item.key, ranking)) ranking.importance
         else NotificationManager.IMPORTANCE_DEFAULT
         val extras = notification.extras
+        val messaging = extras.containsKey(Notification.EXTRA_MESSAGES)
         @Suppress("DEPRECATION")
         val latestMessage = runCatching {
-            Notification.MessagingStyle.Message.getMessagesFromBundleArray(extras.getParcelableArray(Notification.EXTRA_MESSAGES)).lastOrNull()
+            val last = extras.getParcelableArray(Notification.EXTRA_MESSAGES)?.lastOrNull() ?: return@runCatching null
+            Notification.MessagingStyle.Message.getMessagesFromBundleArray(arrayOf(last)).singleOrNull()
         }.getOrNull()
         val person = latestMessage?.senderPerson
         val raw = RawNotificationInput(
@@ -73,9 +86,9 @@ class HelmetNotificationListener : NotificationListenerService() {
             notificationKey = item.key,
             channelId = notification.channelId,
             title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
-            text = latestMessage?.text?.toString() ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString(),
-            bigText = if (latestMessage == null) extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString() else null,
-            textLines = if (latestMessage == null) extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.map { it.toString() }.orEmpty() else emptyList(),
+            text = if (messaging) null else extras.getCharSequence(Notification.EXTRA_TEXT)?.toString(),
+            bigText = if (!messaging) extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString() else null,
+            textLines = if (!messaging) extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.map { it.toString() }.orEmpty() else emptyList(),
             category = notification.category,
             importance = importance,
             postedAtMs = item.postTime,
@@ -83,44 +96,49 @@ class HelmetNotificationListener : NotificationListenerService() {
             isGroupSummary = notification.flags and Notification.FLAG_GROUP_SUMMARY != 0,
             isOngoing = notification.flags and Notification.FLAG_ONGOING_EVENT != 0
         )
-        val event = NotificationNormalizer.normalize(raw, sourceConfig()) ?: return
+        val input = if (messaging) raw.latestOnly(person?.name?.toString(), latestMessage?.text?.toString()) else raw
+        val event = NotificationNormalizer.normalize(input, sourceConfig()) ?: return
+        if (!settings.allows(event.source)) return
+        val key = item.key
         val revision = sequence.incrementAndGet()
-        synchronized(revisions) { revisions[item.key] = revision }
+        synchronized(revisions) { revisions[key] = revision }
         processing.launch {
-        val resolved = NotificationIdentityResolver(this@HelmetNotificationListener).resolve(event, person?.uri, person?.name?.toString())
-        val enriched = if (latestMessage == null && raw.textLines.size > 1) resolved.copy(bodyReadable = false) else resolved
-        synchronized(revisions) {
-        if (revisions[item.key] != revision) return@launch
-        if (event.source != com.helmet.guard.domain.AnnouncementSource.CALL) revisions.remove(item.key)
-        val settings = appGraph.announcementSettings.state.value
-        if (!settings.enabled || !settings.allows(event.source)) {
-            appGraph.diagnostics.log(event.traceId, "notification", event.source.name, if (!settings.enabled) "PROFILE_DISABLED" else "SOURCE_NOT_ALLOWED")
-            return@launch
-        }
-        if (event.source == com.helmet.guard.domain.AnnouncementSource.CALL) {
-            val phoneAllowed = androidx.core.content.ContextCompat.checkSelfPermission(this@HelmetNotificationListener, android.Manifest.permission.READ_PHONE_STATE) == android.content.pm.PackageManager.PERMISSION_GRANTED
-            val telephonyActive = phoneAllowed && com.helmet.guard.core.call.MultiSimCallMonitor.isMonitoring
-            if (telephonyActive && IncomingCallNotificationPolicy.canDescribeIncomingCall(event.category, event.title, event.text)) {
-                appGraph.callSessions.onDialerNotification(enriched)
-                appGraph.diagnostics.log(event.traceId, "notification", "DIALER_IDENTITY", "JOIN_PENDING")
-            } else if (!telephonyActive && IncomingCallNotificationPolicy.canDescribeIncomingCall(event.category, event.title, event.text)) {
-                val result = appGraph.announcements.submit(enriched, settings.profile())
-                submittedCalls.accept(item.key, result)?.let { appGraph.announcements.revoke(it) }
-                appGraph.diagnostics.log(event.traceId, "notification", "CALL", result.reasonCode)
-            } else {
-                submittedCalls.remove(item.key)?.let { appGraph.announcements.revoke(it) }
+            val resolved = resolver.resolve(event, person?.uri, person?.name?.toString(), allowedAtReceipt)
+            val enriched = if (input.textLines.size > 1) resolved.copy(bodyReadable = false) else resolved
+            val currentSource = sourceConfig()
+            synchronized(revisions) {
+                if (!revisions.remove(key, revision)) return@launch
+                if (!repository.permits(event.traceId, startedEpoch) ||
+                    settings != appGraph.announcementSettings.state.value ||
+                    !currentSource.authorizes(event.source, event.packageName)) return@launch
+                if (event.source == AnnouncementSource.CALL) {
+                    val phoneAllowed = androidx.core.content.ContextCompat.checkSelfPermission(
+                        this@HelmetNotificationListener, android.Manifest.permission.READ_PHONE_STATE
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    val telephonyActive = phoneAllowed && com.helmet.guard.core.call.MultiSimCallMonitor.isMonitoring
+                    if (!IncomingCallNotificationPolicy.canDescribeIncomingCall(event.category, event.title, event.text)) {
+                        appGraph.callSessions.removePendingIdentity(key)
+                        submittedCalls.remove(key)?.let(repository::revoke)
+                    } else if (callGeneration == appGraph.callSessions.identityGeneration) {
+                        if (telephonyActive) {
+                            appGraph.callSessions.onDialerNotification(enriched, startedEpoch, callGeneration)
+                            appGraph.diagnostics.log(event.traceId, "notification", "DIALER_IDENTITY", "JOIN_PENDING")
+                        } else {
+                            val result = repository.submit(enriched, settings.profile(), startedEpoch)
+                            submittedCalls.accept(key, result)?.let(repository::revoke)
+                            appGraph.diagnostics.log(event.traceId, "notification", "CALL", result.reasonCode)
+                        }
+                    }
+                } else {
+                    val evaluation = repository.submit(enriched, settings.profile(), startedEpoch)
+                    appGraph.diagnostics.log(
+                        event.traceId, "notification", event.source.name, evaluation.reasonCode,
+                        metrics = mapOf("category" to evaluation.announcement?.category?.name,
+                            "importance" to event.importance, "contentAvailable" to enriched.bodyReadable,
+                            "contactMatched" to enriched.senderContactMatched, "hasSender" to (enriched.senderLabel != null))
+                    )
+                }
             }
-        } else {
-            val evaluation = appGraph.announcements.submit(enriched, settings.profile())
-            appGraph.diagnostics.log(
-                event.traceId,
-                "notification",
-                event.source.name,
-                evaluation.reasonCode,
-                metrics = mapOf("category" to evaluation.announcement?.category?.name, "importance" to event.importance, "contentAvailable" to enriched.bodyReadable, "contactMatched" to enriched.senderContactMatched, "hasSender" to (enriched.senderLabel != null))
-            )
-        }
-        }
         }
     }
 

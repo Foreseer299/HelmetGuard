@@ -38,8 +38,6 @@ const val ACTION_SMS_DELIVERED = "com.helmet.guard.action.SMS_DELIVERED"
 private const val ACTION_SMS_TEST_SENT = "com.helmet.guard.action.SMS_TEST_SENT"
 private const val EXTRA_EVENT = "event_id"
 private const val EXTRA_CONTACT = "contact_id"
-private const val EXTRA_CONTACT_NAME = "contact_name"
-private const val EXTRA_PHONE_MASKED = "phone_masked"
 private const val EXTRA_PART = "part_index"
 private const val EXTRA_COUNT = "part_count"
 private const val EXTRA_KIND = "kind"
@@ -188,7 +186,7 @@ class SmsPipeline(
                 queuedParts += parts.size
                 queuedContacts++
             }.onFailure { throwable ->
-                errors += "${contact.name}：${throwable.message ?: "发送调用失败"}"
+                errors += "短信发送调用失败"
                 parts.indices.forEach { part ->
                     database.smsParts().upsert(row(eventId, contact, part, parts.size, "SENT", SmsPartState.FAILED, -1, throwable.javaClass.simpleName))
                     database.smsParts().upsert(row(eventId, contact, part, parts.size, "DELIVERED", SmsPartState.FAILED, -1, "短信未提交"))
@@ -230,8 +228,6 @@ class SmsPipeline(
             data = Uri.parse("helmetguard://sms/$eventId/${contact.id}/$kind/$part")
             putExtra(EXTRA_EVENT, eventId)
             putExtra(EXTRA_CONTACT, contact.id)
-            putExtra(EXTRA_CONTACT_NAME, contact.name)
-            putExtra(EXTRA_PHONE_MASKED, mask(contact.phone))
             putExtra(EXTRA_PART, part)
             putExtra(EXTRA_COUNT, count)
             putExtra(EXTRA_KIND, kind)
@@ -286,28 +282,11 @@ class SmsStatusReceiver : BroadcastReceiver() {
                     SmsDeliveryStatus.UNKNOWN -> "收到状态报告，但尚不能确认送达"
                     null -> smsResultDescription(callbackResultCode, kind)
                 }
-                val db = GuardDatabase.create(context)
-                db.withTransaction {
-                    val previous = db.smsParts().forEvent(eventId).firstOrNull {
-                        it.contactId == contactId && it.partIndex == partIndex && it.kind == kind
-                    }
-                    if (kind == "DELIVERED" && previous?.state in setOf(SmsPartState.DELIVERED.name, SmsPartState.FAILED.name)) return@withTransaction
-                    db.smsParts().upsert(
-                        SmsPartEntity(
-                            eventId = eventId,
-                            contactId = contactId,
-                            contactName = intent.getStringExtra(EXTRA_CONTACT_NAME).orEmpty(),
-                            phoneMasked = intent.getStringExtra(EXTRA_PHONE_MASKED).orEmpty(),
-                            partIndex = partIndex,
-                            partCount = partCount,
-                            kind = kind,
-                            state = state.name,
-                            resultCode = callbackResultCode,
-                            detail = detail,
-                            updatedAtMs = System.currentTimeMillis()
-                        )
-                    )
-                }
+                if (intent.getStringExtra(EXTRA_KIND) != kind ||
+                    intent.dataString != "helmetguard://sms/$eventId/$contactId/$kind/$partIndex") return@launch
+                context.appGraph.incidents.recordReceipt(
+                    SmsReceipt(eventId, contactId, partIndex, partCount, kind, state, callbackResultCode, detail)
+                )
             } catch (error: Exception) {
                 context.appGraph.diagnostics.log("sms-receipt", "sms", "receipt_persist", error.javaClass.simpleName)
             } finally {

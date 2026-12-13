@@ -17,7 +17,9 @@ import kotlinx.coroutines.flow.asStateFlow
  * Process-local privacy-preserving announcement bus. It never persists notification body text.
  * Queue ordering is by priority then creation time; exact duplicates are suppressed for 60 seconds.
  */
-class AnnouncementRepository {
+internal data class AnnouncementDelivery(val announcement: Announcement, val epoch: Long)
+
+class AnnouncementRepository(private val contactsAllowed: () -> Boolean = { true }) {
     private val _announcements = MutableSharedFlow<Announcement>(extraBufferCapacity = 32)
     val announcements: SharedFlow<Announcement> = _announcements.asSharedFlow()
     private val _lastEvaluation = MutableStateFlow<AnnouncementEvaluation?>(null)
@@ -29,6 +31,12 @@ class AnnouncementRepository {
         private set
     private val revoked = linkedSetOf<String>()
     @Synchronized fun permits(traceId: String, startedEpoch: Long): Boolean = !safetyBlocked && epoch == startedEpoch && traceId !in revoked
+    @Synchronized internal fun captureEpoch(): Long? = if (safetyBlocked) null else epoch
+
+    @Synchronized internal fun permits(delivery: AnnouncementDelivery): Boolean =
+        permits(delivery.announcement.traceId, delivery.epoch) &&
+            (!delivery.announcement.requiresContacts || contactsAllowed())
+
     @Volatile var safetyBlocked: Boolean = false
         private set
 
@@ -36,17 +44,28 @@ class AnnouncementRepository {
     fun setSafetyBlocked(blocked: Boolean) {
         if (safetyBlocked == blocked) return
         safetyBlocked = blocked
-        if (blocked) { epoch++; scheduler.clear(); _cancellations.tryEmit(null) }
+        if (blocked) clear()
     }
 
     @Synchronized
     fun revoke(traceId: String) {
         revoked.add(traceId); if (revoked.size > 1024) revoked.remove(revoked.first())
-        scheduler.revoke(traceId); _cancellations.tryEmit(traceId) }
+        scheduler.revoke(traceId)
+        if (_lastEvaluation.value?.announcement?.traceId == traceId) _lastEvaluation.value = null
+        _cancellations.tryEmit(traceId)
+    }
 
     @Synchronized
-    fun submit(event: NotificationEvent, profile: AnnouncementProfile = AnnouncementProfile()): AnnouncementEvaluation {
+    fun submit(
+        event: NotificationEvent,
+        profile: AnnouncementProfile = AnnouncementProfile(),
+        startedEpoch: Long = epoch
+    ): AnnouncementEvaluation {
         if (safetyBlocked) return AnnouncementEvaluation(AnnouncementDecision.FILTERED, "INCIDENT_ACTIVE")
+        if (!permits(event.traceId, startedEpoch)) return AnnouncementEvaluation(AnnouncementDecision.FILTERED, "REVOKED")
+        if (event.senderContactMatched && !contactsAllowed()) {
+            return AnnouncementEvaluation(AnnouncementDecision.FILTERED, "CONTACT_PERMISSION_REVOKED")
+        }
         val evaluated = AnnouncementPolicy.evaluate(event, profile)
         val announcement = evaluated.announcement
         val result = if (announcement != null) scheduler.enqueue(announcement, event.receivedElapsedMs) else evaluated
@@ -56,11 +75,22 @@ class AnnouncementRepository {
     }
 
     @Synchronized
-    fun poll(nowElapsedMs: Long): Announcement? = scheduler.poll(nowElapsedMs)
+    fun poll(nowElapsedMs: Long): Announcement? = pollDelivery(nowElapsedMs)?.announcement
+
+    @Synchronized
+    internal fun pollDelivery(nowElapsedMs: Long): AnnouncementDelivery? {
+        while (true) {
+            val item = scheduler.poll(nowElapsedMs) ?: return null
+            val delivery = AnnouncementDelivery(item, epoch)
+            if (permits(delivery)) return delivery
+            if (_lastEvaluation.value?.announcement?.traceId == item.traceId) _lastEvaluation.value = null
+        }
+    }
 
     @Synchronized
     fun clear() {
         epoch++
+        _lastEvaluation.value = null
         scheduler.clear()
         _cancellations.tryEmit(null)
     }

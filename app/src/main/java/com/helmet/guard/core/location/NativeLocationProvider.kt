@@ -14,7 +14,6 @@ import androidx.core.content.ContextCompat
 import com.helmet.guard.domain.LocationFix
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 sealed interface LocationOutcome {
@@ -61,57 +60,50 @@ class NativeLocationProvider(private val context: Context) {
         val bestObserved = java.util.concurrent.atomic.AtomicReference<Location?>(null)
         val current = withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine<Location?> { continuation ->
-                val finished = AtomicBoolean(false)
-                val registrationLock = Any()
+                val registration = LocationRegistration()
                 var best: Location? = null
                 lateinit var listener: LocationListener
 
+                fun unregister() = registration.finish { runCatching { locationManager.removeUpdates(listener) } }
+
                 fun finish(value: Location?) {
-                    synchronized(registrationLock) {
-                        if (finished.compareAndSet(false, true)) {
-                            runCatching { locationManager.removeUpdates(listener) }
-                            if (continuation.isActive) continuation.resume(value)
-                        }
-                    }
+                    if (unregister() && continuation.isActive) continuation.resume(value)
                 }
 
                 listener = object : LocationListener {
-                    override fun onLocationChanged(location: Location) {
-                        if (!location.isRecentAndValid()) return
+                    override fun onLocationChanged(location: Location) = registration.whileOpen {
+                        if (!location.isRecentAndValid()) return@whileOpen
                         if (best == null || quality(location) > quality(best!!)) {
                             best = location
                             bestObserved.set(location)
                         }
                         if (location.hasAccuracy() && location.accuracy <= 35f) finish(location)
                     }
-                    override fun onProviderDisabled(provider: String) {
+                    override fun onProviderDisabled(provider: String) = registration.whileOpen {
                         if (providers.none { runCatching { locationManager.isProviderEnabled(it) }.getOrDefault(false) }) finish(best)
                     }
                     @Deprecated("Deprecated by Android") override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
                 }
-                continuation.invokeOnCancellation {
-                    synchronized(registrationLock) {
-                        if (finished.compareAndSet(false, true)) runCatching { locationManager.removeUpdates(listener) }
-                    }
-                }
-                synchronized(registrationLock) {
-                    var registered = false
-                    providers.forEach { provider ->
-                        if (!finished.get() && continuation.isActive) {
+                continuation.invokeOnCancellation { unregister() }
+                var registered = false
+                providers.forEach { provider ->
+                    registration.whileOpen {
+                        if (continuation.isActive) {
                             registered = runCatching {
                                 locationManager.requestLocationUpdates(provider, 0L, 0f, listener, Looper.getMainLooper())
                                 true
                             }.getOrDefault(false) || registered
                         }
                     }
-                    if (!registered) finish(null)
                 }
+                if (!registered) finish(null)
             }
         }
+        // A cached fix can cross the freshness limit while waiting for live updates.
+        val observed = (current ?: bestObserved.get())?.takeIf { it.isRecentAndValid() }
         return when {
-            current != null -> LocationOutcome.Success(current.toDomain(historical = false))
-            bestObserved.get() != null -> LocationOutcome.Success(bestObserved.get()!!.toDomain(historical = false))
-            lastKnown != null -> LocationOutcome.Success(lastKnown.toDomain(historical = true))
+            observed != null -> LocationOutcome.Success(observed.toDomain(historical = false))
+            lastKnown != null && lastKnown.isRecentAndValid() -> LocationOutcome.Success(lastKnown.toDomain(historical = true))
             else -> LocationOutcome.Unavailable("定位超时，短信将发送无坐标版本")
         }
     }

@@ -12,7 +12,6 @@ import com.helmet.guard.core.notification.AnnouncementRepository
 import com.helmet.guard.domain.AnnouncementSource
 import com.helmet.guard.domain.NotificationEvent
 import java.util.UUID
-import java.util.concurrent.Executor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -81,21 +80,36 @@ class MultiSimCallMonitor(
  * Joins Telephony lifecycle with dialer notification identity. A short delay gives the dialer
  * notification time to arrive; if it does not, the safe text is simply “有来电”.
  */
-class CallSessionCoordinator(private val announcements: AnnouncementRepository,
+class CallSessionCoordinator(
+    private val announcements: AnnouncementRepository,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val elapsedTime: () -> Long = { SystemClock.elapsedRealtime() },
     private val profile: () -> com.helmet.guard.domain.AnnouncementProfile = { com.helmet.guard.domain.AnnouncementProfile() }) {
+    private data class Identity(
+        val key: String, val label: String?, val matched: Boolean, val received: Long, val epoch: Long
+    )
+
     private data class Session(
         val subscriptionId: Int,
         val traceId: String,
         val startedElapsedMs: Long,
-        var identity: String? = null,
+        val epoch: Long,
+        var identity: Identity? = null,
         var emitted: Boolean = false,
         var emitJob: Job? = null
     )
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val sessions = linkedMapOf<Int, Session>()
-    private var pendingIdentity: NotificationEvent? = null
-    @Synchronized fun clear() { sessions.values.forEach { it.emitJob?.cancel(); announcements.revoke(it.traceId) }; sessions.clear(); pendingIdentity = null }
+    private var pendingIdentity: Identity? = null
+    @Volatile var identityGeneration = 0L
+        private set
+    @Synchronized
+    fun clear() {
+        identityGeneration++
+        sessions.values.forEach { it.emitJob?.cancel(); announcements.revoke(it.traceId) }
+        sessions.clear()
+        pendingIdentity = null
+    }
 
     @Synchronized
     fun onState(subscriptionId: Int, state: Int, elapsedMs: Long) {
@@ -103,45 +117,63 @@ class CallSessionCoordinator(private val announcements: AnnouncementRepository,
             TelephonyManager.CALL_STATE_RINGING -> {
                 val existing = sessions[subscriptionId]
                 if (existing != null) return
-                val session = Session(subscriptionId, UUID.randomUUID().toString(), elapsedMs)
+                val epoch = announcements.captureEpoch() ?: return
+                val session = Session(subscriptionId, UUID.randomUUID().toString(), elapsedMs, epoch)
                 sessions[subscriptionId] = session
                 if (sessions.size > 1) sessions.values.forEach { it.identity = null }
-                else pendingIdentity?.takeIf { elapsedMs - it.receivedElapsedMs in 0..5000 }?.let { session.identity = extractIdentity(it) }
+                else session.identity = pendingIdentity?.takeIf { it.epoch == epoch && elapsedMs - it.received in 0..5000 }
                 pendingIdentity = null
                 session.emitJob = scope.launch {
                     delay(700)
-                    emitIfActive(subscriptionId)
+                    emitIfActive(session)
                 }
             }
             TelephonyManager.CALL_STATE_OFFHOOK,
-            TelephonyManager.CALL_STATE_IDLE -> sessions.remove(subscriptionId)?.let { it.emitJob?.cancel(); announcements.revoke(it.traceId) }
+            TelephonyManager.CALL_STATE_IDLE -> {
+                identityGeneration++
+                pendingIdentity = null
+                sessions.remove(subscriptionId)?.let { it.emitJob?.cancel(); announcements.revoke(it.traceId) }
+            }
         }
     }
 
     @Synchronized
-    fun onDialerNotification(event: NotificationEvent) {
-        if (!com.helmet.guard.core.notification.IncomingCallNotificationPolicy.canDescribeIncomingCall(event.category, event.title, event.text)) return
-        if (sessions.isEmpty()) { pendingIdentity = event; return }
-        val candidates = sessions.values.filter { event.receivedElapsedMs - it.startedElapsedMs in -1_000L..5_000L }
-        if (candidates.size != 1) { candidates.forEach { it.identity = null }; return }
-        val session = candidates.single()
-        if (event.receivedElapsedMs - session.startedElapsedMs !in -1_000L..5_000L) return
-        session.identity = extractIdentity(event)
+    fun removePendingIdentity(key: String) {
+        if (pendingIdentity?.key == key) pendingIdentity = null
+        sessions.values.filter { it.identity?.key == key }.forEach {
+            it.identity = null
+            if (it.emitted) announcements.revoke(it.traceId)
+        }
     }
 
     @Synchronized
-    private fun emitIfActive(subscriptionId: Int) {
-        val session = sessions[subscriptionId] ?: return
+    fun onDialerNotification(
+        event: NotificationEvent, startedEpoch: Long = announcements.epoch, generation: Long = identityGeneration
+    ) {
+        if (generation != identityGeneration || !announcements.permits(event.traceId, startedEpoch)) return
+        if (!com.helmet.guard.core.notification.IncomingCallNotificationPolicy.canDescribeIncomingCall(event.category, event.title, event.text)) return
+        val identity = Identity(event.notificationKey, extractIdentity(event), event.senderContactMatched, event.receivedElapsedMs, startedEpoch)
+        if (sessions.isEmpty()) { pendingIdentity = identity; return }
+        val candidates = sessions.values.filter { event.receivedElapsedMs - it.startedElapsedMs in -1_000L..5_000L }
+        if (candidates.size != 1) { candidates.forEach { it.identity = null }; return }
+        val session = candidates.single()
+        if (session.epoch == startedEpoch) session.identity = identity
+    }
+
+    @Synchronized
+    private fun emitIfActive(session: Session) {
+        val subscriptionId = session.subscriptionId
+        if (sessions[subscriptionId] !== session) return
         if (session.emitted) return
         session.emitted = true
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = elapsedTime()
         announcements.submit(
             NotificationEvent(
                 traceId = session.traceId,
                 packageName = "system.telephony.subscription.$subscriptionId",
                 notificationKey = "call:${session.traceId}",
                 channelId = null,
-                title = session.identity.orEmpty(),
+                title = session.identity?.label.orEmpty(),
                 text = "来电",
                 category = android.app.Notification.CATEGORY_CALL,
                 importance = android.app.NotificationManager.IMPORTANCE_HIGH,
@@ -150,8 +182,9 @@ class CallSessionCoordinator(private val announcements: AnnouncementRepository,
                 isGroupSummary = false,
                 isOngoing = false,
                 source = AnnouncementSource.CALL,
-                senderLabel = session.identity
-            ), profile()
+                senderLabel = session.identity?.label,
+                senderContactMatched = session.identity?.matched == true
+            ), profile(), session.epoch
         )
     }
 
@@ -161,6 +194,6 @@ class CallSessionCoordinator(private val announcements: AnnouncementRepository,
         return candidates.firstOrNull { text ->
             text.isNotBlank() && text.length <= 40 && !text.contains("正在来电") && !text.equals("来电", true)
         }?.replace(Regex("(正在)?来电|电话"), "")?.trim()
-            ?.takeIf { it.isNotBlank() && !it.contains(Regex("\\d{5,}")) }
+            ?.takeIf { it.isNotBlank() && it.count(Char::isDigit) < 5 }
     }
 }

@@ -17,10 +17,8 @@ class BootReceiver : BroadcastReceiver() {
         val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
-                if (context.appGraph.preferences.monitoringEnabled.first() || context.appGraph.preferences.testModeEnabled.first()) {
-                    val service = Intent(context, HelmetGuardService::class.java).setAction(
-                        if (context.appGraph.preferences.monitoringEnabled.first()) HelmetGuardService.ACTION_START else HelmetGuardService.ACTION_SYNC_TEST_MODE
-                    )
+                if (context.appGraph.preferences.guardMode.first().restoreConnection()) {
+                    val service = Intent(context, HelmetGuardService::class.java).setAction(HelmetGuardService.ACTION_RESTORE)
                     runCatching { ContextCompat.startForegroundService(context, service) }
                 }
                 context.appGraph.incidents.restorePending()

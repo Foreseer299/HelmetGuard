@@ -11,3 +11,19 @@ internal fun locationAgeMs(fixElapsedNanos: Long, nowElapsedNanos: Long, fixWall
     }
     return age.takeIf { it >= 0 }
 }
+
+/** Serializes registration, callbacks and teardown. Callbacks queued before removal may arrive late. */
+internal class LocationRegistration {
+    private var finished = false
+
+    @Synchronized fun whileOpen(action: () -> Unit) {
+        if (!finished) action()
+    }
+
+    @Synchronized fun finish(remove: () -> Unit): Boolean {
+        if (finished) return false
+        finished = true
+        remove()
+        return true
+    }
+}

@@ -12,7 +12,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 data class AnnouncementSettingsSnapshot(
@@ -61,38 +60,21 @@ data class AnnouncementSettingsSnapshot(
     }
 }
 
-class AnnouncementSettingsState(preferences: GuardPreferences) {
+class AnnouncementSettingsState(preferences: GuardPreferences, repository: AnnouncementRepository) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _state = MutableStateFlow(AnnouncementSettingsSnapshot())
     val state: StateFlow<AnnouncementSettingsSnapshot> = _state.asStateFlow()
 
     init {
-        scope.launch { preferences.phoneTestPlayback.collectLatest { update { copy(phoneTestPlayback = it) } } }
-        scope.launch { preferences.smsSpeechMode.collectLatest { raw -> update { copy(smsSpeechMode = runCatching { CommunicationSpeechMode.valueOf(raw) }.getOrDefault(CommunicationSpeechMode.SOURCE)) } } }
-        scope.launch { preferences.callSpeechMode.collectLatest { raw -> update { copy(callSpeechMode = runCatching { CommunicationSpeechMode.valueOf(raw) }.getOrDefault(CommunicationSpeechMode.SOURCE)) } } }
-        scope.launch { preferences.announcementMode.collectLatest { update { copy(mode = it) } } }
-        scope.launch { preferences.riderPackages.collectLatest { update { copy(riderPackages = it) } } }
-        scope.launch { preferences.announcementsEnabled.collectLatest { update { copy(enabled = it) } } }
-        scope.launch { preferences.announcementDetail.collectLatest { raw -> update { copy(detail = runCatching { ContentDetail.valueOf(raw) }.getOrDefault(ContentDetail.STANDARD)) } } }
-        scope.launch { preferences.ttsVoiceName.collectLatest { update { copy(voiceName = it) } } }
-        scope.launch { preferences.ttsSpeechRate.collectLatest { update { copy(speechRate = it) } } }
-        scope.launch { preferences.ttsPitch.collectLatest { update { copy(pitch = it) } } }
-        scope.launch { preferences.helmetVolume.collectLatest { update { copy(volume = it) } } }
-        scope.launch { preferences.announceCalls.collectLatest { update { copy(calls = it) } } }
-        scope.launch { preferences.announceSms.collectLatest { update { copy(sms = it) } } }
-        scope.launch { preferences.announceRiderApps.collectLatest { update { copy(riderApps = it) } } }
-        scope.launch { preferences.announceRiderIncome.collectLatest { update { copy(riderIncome = it) } } }
-        scope.launch { preferences.hideVerificationCodes.collectLatest { update { copy(hideVerificationCodes = it) } } }
         scope.launch {
-            preferences.mutedAnnouncementEvents.collectLatest { names ->
-                val categories = names.mapNotNull { runCatching { RiderEventCategory.valueOf(it) }.getOrNull() }.toSet()
-                update { copy(mutedCategories = categories) }
+            preferences.announcementSnapshot.collect { next ->
+                synchronized(repository) {
+                    if (_state.value != next) {
+                        _state.value = next
+                        repository.clear()
+                    }
+                }
             }
         }
-    }
-
-    @Synchronized
-    private fun update(block: AnnouncementSettingsSnapshot.() -> AnnouncementSettingsSnapshot) {
-        _state.value = _state.value.block()
     }
 }

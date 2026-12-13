@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.helmet.guard.AppGraph
+import com.helmet.guard.core.diagnostics.saveDiagnosticZip
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -39,8 +40,7 @@ fun DiagnosticExportButton(graph: AppGraph, modifier: Modifier = Modifier.fillMa
                 try {
                     withContext(Dispatchers.IO) {
                         val stream = requireNotNull(context.contentResolver.openOutputStream(uri, "wt"))
-                        stream.use { output -> file.inputStream().use { it.copyTo(output) } }
-                        graph.diagnosticExporter.markSaved(file)
+                        saveDiagnosticZip(file, stream, graph.diagnosticExporter::markSaved)
                     }
                     graph.runtime.postMessage("诊断日志已保存，下次将从本次记录之后继续导出。")
                 } catch (cancelled: CancellationException) {

@@ -26,7 +26,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.helmet.guard.AppGraph
 import com.helmet.guard.data.db.AccidentEntity
-import com.helmet.guard.data.db.TelemetrySampleEntity
+import com.helmet.guard.data.recording.RecordingDetails
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.helmet.guard.domain.RecordingSession
 import com.helmet.guard.ui.components.*
 import com.helmet.guard.ui.icons.GuardIcons
@@ -60,7 +62,7 @@ fun HistoryScreen(graph: AppGraph) {
     var samplesError by remember { mutableStateOf(false) }
     val visibleSessions = remember(sessions, includeSimulations) { sessions.filter { includeSimulations || !it.isSimulation } }
     val visibleAccidents = remember(accidents, includeSimulations) { accidents.filter { includeSimulations || !it.isSimulation } }
-    var sessionSamples by remember { mutableStateOf<List<TelemetrySampleEntity>>(emptyList()) }
+    var sessionSamples by remember { mutableStateOf(RecordingDetails()) }
     var selectedAccidentId by remember { mutableStateOf<Long?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -253,13 +255,13 @@ fun HistoryScreen(graph: AppGraph) {
     }
 
     LaunchedEffect(selectedSession?.id, selectedSession?.endedAtMs) {
-        sessionSamples = emptyList()
+        sessionSamples = RecordingDetails()
         val session = selectedSession ?: return@LaunchedEffect
         do {
-            samplesLoading = sessionSamples.isEmpty()
+            samplesLoading = sessionSamples.frames == 0
             samplesError = false
             try {
-                sessionSamples = graph.recorder.loadSamples(session.id)
+                sessionSamples = withContext(Dispatchers.Default) { graph.recorder.loadDetails(session.id) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -320,27 +322,17 @@ fun HistoryScreen(graph: AppGraph) {
 @Composable
 private fun SessionDetailDialog(
     session: RecordingSession,
-    rows: List<TelemetrySampleEntity>,
+    rows: RecordingDetails,
     loading: Boolean,
     loadError: Boolean,
     exporting: Boolean,
     dismiss: () -> Unit,
     export: () -> Unit
 ) {
-    val acceleration = rows.mapNotNull { it.accelerationG }
-    val gyro = rows.mapNotNull { it.angularSpeedDps }
     val taggedCounts = remember(rows) {
-        rows.filter { !it.eventTag.isNullOrBlank() }
-            .groupBy { it.eventMarkerId to it.eventTag.orEmpty() }
-            .map { (_, group) ->
-                val tag = group.first().eventTag.orEmpty()
-                val peak = group.maxOfOrNull { it.accelerationG ?: 1f } ?: 1f
-                "$tag（峰值 %.2fg · %d帧）".format(peak, group.size)
-            }
+        rows.tags.map { "${it.name}（峰值 %.2fg · %d帧）".format(it.peak, it.frames) }
     }
-    val alarmRows = remember(rows) {
-        rows.filter { !it.alarmTriggered.isNullOrBlank() }
-    }
+    val alarmRows = rows.alarms
     AlertDialog(
         onDismissRequest = dismiss,
         shape = RoundedCornerShape(24.dp),
@@ -355,8 +347,8 @@ private fun SessionDetailDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text("报警触发记录（共 ${alarmRows.size} 次）", style = MaterialTheme.typography.labelMedium, color = GuardRed)
-                            alarmRows.take(8).forEach { r ->
+                            Text("报警触发记录（共 ${rows.alarmCount} 次）", style = MaterialTheme.typography.labelMedium, color = GuardRed)
+                            alarmRows.forEach { r ->
                                 val src = when (r.alarmTriggered) {
                                     "HELMET_HARDWARE" -> "头盔硬件触发"
                                     "PHONE_ALGORITHM" -> "手机算法触发"
@@ -388,16 +380,16 @@ private fun SessionDetailDialog(
                 if (loading) Text("正在读取数据…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (loadError) Text("数据读取失败，请关闭后重新打开。", color = MaterialTheme.colorScheme.error)
                 Text("加速度曲线", fontWeight = FontWeight.SemiBold)
-                MiniLineChart(acceleration.downsample(), GuardBlue, Modifier.fillMaxWidth().height(96.dp), emptyHint = "暂无加速度采样点")
+                MiniLineChart(rows.acceleration, GuardBlue, Modifier.fillMaxWidth().height(96.dp), emptyHint = "暂无加速度采样点")
                 Text(
-                    "峰值 ${acceleration.maxOrNull()?.let { "%.2fg".format(it) } ?: "--"} · 平均 ${acceleration.takeIf { it.isNotEmpty() }?.average()?.let { "%.2fg".format(it) } ?: "--"}",
+                    "峰值 ${rows.peakAcceleration?.let { "%.2fg".format(it) } ?: "--"} · 平均 ${rows.averageAcceleration?.let { "%.2fg".format(it) } ?: "--"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text("角速度曲线", fontWeight = FontWeight.SemiBold)
-                MiniLineChart(gyro.downsample(), GuardOrange, Modifier.fillMaxWidth().height(96.dp), emptyHint = "暂无角速度采样点")
+                MiniLineChart(rows.gyro, GuardOrange, Modifier.fillMaxWidth().height(96.dp), emptyHint = "暂无角速度采样点")
                 Text(
-                    "峰值 ${gyro.maxOrNull()?.let { "%.0f°/s".format(it) } ?: "--"}",
+                    "峰值 ${rows.peakGyro?.let { "%.0f°/s".format(it) } ?: "--"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -475,11 +467,6 @@ private fun channelText(session: RecordingSession): String = buildList {
     if (session.channels.attitude) add("姿态")
     if (session.channels.detectorFeatures) add("特征")
 }.joinToString("/")
-private fun List<Float>.downsample(): List<Float> {
-    if (size <= 180) return this
-    val step = size / 180f
-    return List(180) { this[(it * step).toInt().coerceAtMost(lastIndex)] }
-}
 private fun stageColor(stage: String) = when (stage) {
     "SENT" -> GuardGreen
     "FAILED" -> GuardRed

@@ -6,7 +6,9 @@ import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
-import java.io.File
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import java.io.Closeable
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -27,11 +29,11 @@ data class OfflineTtsEngineInfo(
     val embeddedFallbackAvailable: Boolean
 )
 
-/** Local TTS only. Text and generated audio stay in app-private storage and are deleted after use. */
+/** Local TTS only. System-engine output uses an anonymous seekable memory descriptor. */
 class LocalTtsSynthesizer(context: Context) {
     private val appContext = context.applicationContext
     private val ready = CompletableDeferred<Boolean>()
-    private val pending = ConcurrentHashMap<String, CompletableDeferred<Result<File>>>()
+    private val pending = ConcurrentHashMap<String, CompletableDeferred<Result<Unit>>>()
     private val embeddedFallback = EmbeddedSherpaTtsSynthesizer(appContext)
     private val synthesisMutex = Mutex()
     private val previewPlayer = PhoneTestPlayer(appContext)
@@ -54,10 +56,7 @@ class LocalTtsSynthesizer(context: Context) {
                     tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) = Unit
                         override fun onDone(utteranceId: String?) {
-                            utteranceId?.let { id ->
-                                val waiting = pending.remove(id)
-                                if (waiting == null || !waiting.complete(Result.success(fileFor(id)))) fileFor(id).delete()
-                            }
+                            utteranceId?.let { pending.remove(it)?.complete(Result.success(Unit)) }
                         }
                         @Deprecated("Deprecated by Android")
                         override fun onError(utteranceId: String?) = fail(utteranceId, "TTS synthesis failed")
@@ -131,26 +130,36 @@ class LocalTtsSynthesizer(context: Context) {
         pitch: Float,
         targetRateHz: Int
     ): ShortArray {
-        tts.voice = voice
+        check(tts.setVoice(voice) == TextToSpeech.SUCCESS && tts.voice == voice && voice in eligibleVoices()) {
+            "Offline voice selection failed"
+        }
         tts.setSpeechRate(speechRate.coerceIn(.6f, 1.5f))
         tts.setPitch(pitch.coerceIn(.6f, 1.5f))
         val id = UUID.randomUUID().toString()
-        val file = fileFor(id)
-        val result = CompletableDeferred<Result<File>>()
-        pending[id] = result
-        var completedNormally = false
-        return try {
-            check(tts.synthesizeToFile(text, Bundle(), file, id) == TextToSpeech.SUCCESS) { "TTS engine rejected synthesis" }
-            val completed = result.await().getOrThrow()
-            currentCoroutineContext().ensureActive()
-            withContext(Dispatchers.IO) {
-                PcmResampler.toMonoAt(WavPcmReader.read(completed.readBytes()), targetRateHz)
-            }.also { completedNormally = true }
-        } finally {
-            pending.remove(id)
-            result.cancel()
-            if (!completedNormally) runCatching { tts.stop() }
-            file.delete()
+        val result = CompletableDeferred<Result<Unit>>()
+        // The service needs a seekable FD to patch the RIFF header. A pipe cannot provide this.
+        val fd = Os.memfd_create("helmetguard-tts", 0)
+        return useSynthesisOutput(Closeable { Os.close(fd) }, { tts.stop() }) {
+            pending[id] = result
+            try {
+                check(!closed)
+                ParcelFileDescriptor.dup(fd).use { dest ->
+                    check(tts.synthesizeToFile(text, Bundle(), dest, id) == TextToSpeech.SUCCESS) {
+                        "TTS engine rejected synthesis"
+                    }
+                    result.await().getOrThrow()
+                }
+                currentCoroutineContext().ensureActive()
+                withContext(Dispatchers.IO) {
+                    val bytes = readSynthesizedWave(Os.fstat(fd).st_size) { buffer, offset, count ->
+                        Os.pread(fd, buffer, offset, count, offset.toLong())
+                    }
+                    PcmResampler.toMonoAt(WavPcmReader.read(bytes), targetRateHz)
+                }
+            } finally {
+                pending.remove(id)
+                result.cancel()
+            }
         }
     }
 
@@ -194,7 +203,6 @@ class LocalTtsSynthesizer(context: Context) {
         return info.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
     }
 
-    private fun fileFor(id: String) = File(appContext.cacheDir, "tts_$id.wav")
     private fun fail(id: String?, message: String) {
         id?.let { pending.remove(it)?.complete(Result.failure(IllegalStateException(message))) }
     }

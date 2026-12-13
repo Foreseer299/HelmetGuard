@@ -1,6 +1,12 @@
 package com.helmet.guard.data.prefs
 
 import android.content.Context
+import androidx.datastore.preferences.core.Preferences
+import com.helmet.guard.core.detector.GuardMode
+import com.helmet.guard.core.notification.AnnouncementSettingsSnapshot
+import com.helmet.guard.domain.CommunicationSpeechMode
+import com.helmet.guard.domain.ContentDetail
+import com.helmet.guard.domain.RiderEventCategory
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
@@ -15,8 +21,10 @@ import kotlinx.coroutines.flow.map
 private val Context.guardDataStore by preferencesDataStore("guard_preferences_v2")
 
 class GuardPreferences(private val context: Context) {
-    private object Keys {
+    internal object Keys {
         val autoStartOnConnect = booleanPreferencesKey("auto_start_on_connect")
+        val uncommittedCancellations = stringSetPreferencesKey("uncommitted_cancellations")
+        val guardRevision = longPreferencesKey("guard_revision")
         val monitoring = booleanPreferencesKey("monitoring_enabled")
         val boundAddress = stringPreferencesKey("bound_address")
         val boundName = stringPreferencesKey("bound_name")
@@ -60,6 +68,22 @@ class GuardPreferences(private val context: Context) {
         val DEFAULT_EVENT_TAGS = listOf("过坎", "减速带", "急刹车", "坑洼井盖", "急转弯", "摘放头盔")
     }
 
+    private fun Preferences.mode() = GuardMode(
+        this[Keys.monitoring] ?: false, this[Keys.testModeEnabled] ?: false, this[Keys.guardRevision] ?: 0L
+    )
+    internal val guardMode = context.guardDataStore.data.map { it.mode() }
+
+    internal val uncommittedCancellations = context.guardDataStore.data.map { it[Keys.uncommittedCancellations].orEmpty() }
+
+    internal suspend fun rememberCancellation(eventId: Long, pending: Boolean) {
+        context.guardDataStore.edit {
+            val ids = it[Keys.uncommittedCancellations].orEmpty()
+            it[Keys.uncommittedCancellations] = if (pending) ids + eventId.toString() else ids - eventId.toString()
+        }
+    }
+
+    internal val announcementSnapshot = context.guardDataStore.data.map(::announcementSnapshotOf)
+
     val autoStartOnConnect: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.autoStartOnConnect] ?: false }
     val monitoringEnabled: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.monitoring] ?: false }
     val boundAddress: Flow<String?> = context.guardDataStore.data.map { it[Keys.boundAddress] }
@@ -80,8 +104,8 @@ class GuardPreferences(private val context: Context) {
     val announcementsEnabled: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.announcementsEnabled] ?: false }
     val announcementDetail: Flow<String> = context.guardDataStore.data.map { it[Keys.announcementDetail] ?: "STANDARD" }
     val ttsVoiceName: Flow<String> = context.guardDataStore.data.map { it[Keys.ttsVoiceName] ?: "" }
-    val ttsSpeechRate: Flow<Float> = context.guardDataStore.data.map { (it[Keys.ttsSpeechRate] ?: 1.0f).coerceIn(0.6f, 1.5f) }
-    val ttsPitch: Flow<Float> = context.guardDataStore.data.map { (it[Keys.ttsPitch] ?: 1.0f).coerceIn(0.6f, 1.5f) }
+    val ttsSpeechRate: Flow<Float> = context.guardDataStore.data.map { speechSetting(it[Keys.ttsSpeechRate]) }
+    val ttsPitch: Flow<Float> = context.guardDataStore.data.map { speechSetting(it[Keys.ttsPitch]) }
     val helmetVolume: Flow<Int> = context.guardDataStore.data.map { (it[Keys.helmetVolume] ?: 60).coerceIn(0, 100) }
     val announceCalls: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.announceCalls] ?: true }
     val announceSms: Flow<Boolean> = context.guardDataStore.data.map { it[Keys.announceSms] ?: true }
@@ -108,7 +132,10 @@ class GuardPreferences(private val context: Context) {
     val customUpdateFeedUrl: Flow<String> = context.guardDataStore.data.map { it[Keys.customUpdateFeedUrl] ?: "" }
 
     suspend fun setAutoStartOnConnect(value: Boolean) = context.guardDataStore.edit { it[Keys.autoStartOnConnect] = value }
-    suspend fun setMonitoringEnabled(value: Boolean) = context.guardDataStore.edit { it[Keys.monitoring] = value }
+    suspend fun setMonitoringEnabled(value: Boolean) = context.guardDataStore.edit {
+        it[Keys.guardRevision] = it.mode().changed(monitoring = value).revision
+        it[Keys.monitoring] = value
+    }
     suspend fun setCountdownSeconds(value: Int) = context.guardDataStore.edit { it[Keys.countdown] = value.coerceIn(5, 30) }
     suspend fun setSimulationEnabled(value: Boolean) = context.guardDataStore.edit { it[Keys.simulation] = value }
     suspend fun setSmsSubscriptionId(value: Int) = context.guardDataStore.edit { it[Keys.smsSubscription] = value }
@@ -130,8 +157,8 @@ class GuardPreferences(private val context: Context) {
     suspend fun setAnnouncementsEnabled(value: Boolean) = context.guardDataStore.edit { it[Keys.announcementsEnabled] = value }
     suspend fun setAnnouncementDetail(value: String) = context.guardDataStore.edit { it[Keys.announcementDetail] = value }
     suspend fun setTtsVoiceName(value: String) = context.guardDataStore.edit { it[Keys.ttsVoiceName] = value }
-    suspend fun setTtsSpeechRate(value: Float) = context.guardDataStore.edit { it[Keys.ttsSpeechRate] = value.coerceIn(.6f, 1.5f) }
-    suspend fun setTtsPitch(value: Float) = context.guardDataStore.edit { it[Keys.ttsPitch] = value.coerceIn(.6f, 1.5f) }
+    suspend fun setTtsSpeechRate(value: Float) = context.guardDataStore.edit { it[Keys.ttsSpeechRate] = speechSetting(value) }
+    suspend fun setTtsPitch(value: Float) = context.guardDataStore.edit { it[Keys.ttsPitch] = speechSetting(value) }
     suspend fun setHelmetVolume(value: Int) = context.guardDataStore.edit { it[Keys.helmetVolume] = value.coerceIn(0, 100) }
     suspend fun setAnnouncementSources(calls: Boolean, sms: Boolean, riderApps: Boolean) = context.guardDataStore.edit {
         it[Keys.announceCalls] = calls; it[Keys.announceSms] = sms; it[Keys.announceRiderApps] = riderApps
@@ -155,7 +182,10 @@ class GuardPreferences(private val context: Context) {
         it.remove(Keys.boundName)
     }
 
-    suspend fun setTestModeEnabled(value: Boolean) = context.guardDataStore.edit { it[Keys.testModeEnabled] = value }
+    suspend fun setTestModeEnabled(value: Boolean) = context.guardDataStore.edit {
+        it[Keys.guardRevision] = it.mode().changed(testing = value).revision
+        it[Keys.testModeEnabled] = value
+    }
 
     suspend fun setSensitivityMode(mode: com.helmet.guard.domain.SensitivityMode) = context.guardDataStore.edit {
         it[Keys.sensitivityMode] = mode.name
@@ -183,4 +213,29 @@ class GuardPreferences(private val context: Context) {
     suspend fun setTagForwardSeconds(seconds: Int) = context.guardDataStore.edit { it[Keys.tagForwardSeconds] = seconds.coerceIn(3, 30) }
     suspend fun setAutoCheckUpdate(enabled: Boolean) = context.guardDataStore.edit { it[Keys.autoCheckUpdate] = enabled }
     suspend fun setCustomUpdateFeedUrl(url: String) = context.guardDataStore.edit { it[Keys.customUpdateFeedUrl] = url.trim() }
+}
+
+internal fun speechSetting(value: Float?): Float = value?.takeIf { it.isFinite() }?.coerceIn(.6f, 1.5f) ?: 1f
+
+/** Project all privacy and routing fields from the same committed DataStore revision. */
+internal fun announcementSnapshotOf(prefs: Preferences) = with(GuardPreferences.Keys) {
+    AnnouncementSettingsSnapshot(
+        enabled = prefs[announcementsEnabled] ?: false,
+        phoneTestPlayback = prefs[phoneTestPlayback] ?: false,
+        smsSpeechMode = CommunicationSpeechMode.entries.find { it.name == prefs[smsSpeechMode] } ?: CommunicationSpeechMode.SOURCE,
+        callSpeechMode = CommunicationSpeechMode.entries.find { it.name == prefs[callSpeechMode] } ?: CommunicationSpeechMode.SOURCE,
+        mode = prefs[announcementMode] ?: "PERSONAL",
+        riderPackages = prefs[riderPackages]?.toSet().orEmpty(),
+        detail = ContentDetail.entries.find { it.name == prefs[announcementDetail] } ?: ContentDetail.STANDARD,
+        voiceName = prefs[ttsVoiceName].orEmpty(),
+        speechRate = speechSetting(prefs[ttsSpeechRate]),
+        pitch = speechSetting(prefs[ttsPitch]),
+        volume = (prefs[helmetVolume] ?: 60).coerceIn(0, 100),
+        calls = prefs[announceCalls] ?: true,
+        sms = prefs[announceSms] ?: true,
+        riderApps = prefs[announceRiderApps] ?: true,
+        riderIncome = prefs[announceRiderIncome] ?: true,
+        hideVerificationCodes = prefs[hideVerificationCodes] ?: true,
+        mutedCategories = RiderEventCategory.entries.filter { it.name in prefs[mutedAnnouncementEvents].orEmpty() }.toSet()
+    )
 }

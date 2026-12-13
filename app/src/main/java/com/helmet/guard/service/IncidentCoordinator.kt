@@ -1,6 +1,10 @@
 package com.helmet.guard.service
 
 import android.app.NotificationManager
+import androidx.room.withTransaction
+import com.helmet.guard.core.sms.SmsReceipt
+import com.helmet.guard.core.sms.submissionSummary
+import com.helmet.guard.core.sms.needsLateSummary
 import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
@@ -75,17 +79,21 @@ class IncidentCoordinator(
     private var wakeLock: PowerManager.WakeLock? = null
     @Volatile private var sendImmediately = false
 
-    fun trigger(incoming: IncidentCandidate, countdownSeconds: Int? = null) {
+    fun trigger(incoming: IncidentCandidate, countdownSeconds: Int? = null, guardRevision: Long? = null) {
         scope.launch {
             var attemptedEventId: Long? = null
             try {
                 mutex.withLock {
-                    if (!incoming.isSimulation && incoming.source != IncidentSource.MANUAL && preferences.testModeEnabled.first()) {
-                        incoming.hardware?.let {
-                            acknowledgeHardware(it)
-                            cancelHardware(it)
+                    if (!incoming.isSimulation && incoming.source != IncidentSource.MANUAL) {
+                        val mode = preferences.guardMode.first()
+                        if (mode.testing || (guardRevision != null && (!mode.permitsAutomaticAlarm || mode.revision != guardRevision))) {
+                            if (mode.testing) incoming.hardware?.let {
+                                acknowledgeHardware(it)
+                                cancelHardware(it)
+                            }
+                            if (incoming.source == IncidentSource.PHONE_ALGORITHM) context.appGraph.detector.reset()
+                            return@withLock
                         }
-                        return@withLock
                     }
                     val candidate = incoming.copy(eventId = maxOf(System.currentTimeMillis(), (database.accidents().maxEventId() ?: 0L) + 1))
                     val hardware = candidate.hardware
@@ -163,34 +171,49 @@ class IncidentCoordinator(
         )
     }
 
-    fun cancel(eventId: Long? = null) {
+    fun cancel(eventId: Long? = _state.value.eventId) {
         scope.launch {
             mutex.withLock {
                 val current = _state.value
-                if (current.stage != EmergencyStage.COUNTDOWN || (eventId != null && eventId >= 0 && current.eventId != eventId)) return@withLock
+                if (!current.acceptsCountdownAction(eventId)) return@withLock
                 activeJob?.cancelAndJoin()
-                current.eventId?.let {
-                    val record = database.accidents().byId(it)
-                    database.accidents().updateStage(it, EmergencyStage.CANCELLED.name, "用户确认安全并取消")
-                    record?.hardwareIdentity()?.let { hardware -> cancelHardware(hardware) }
-                    if (!current.isSimulation) {
-                        val count = preferences.incrementFalseAlarmCount()
-                        val mode = preferences.sensitivityMode.first()
-                        context.appGraph.thresholdSync.reportFalseAlarm(mode, count, record?.peakAccelerationG ?: 0f)
-                    }
+                val id = requireNotNull(current.eventId)
+                val saved = saveCancellation(
+                    { database.accidents().updateStage(id, EmergencyStage.CANCELLED.name, "用户确认安全并取消") },
+                    { preferences.rememberCancellation(id, pending = true) }
+                )
+                val record = try {
+                    database.accidents().byId(id)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    context.appGraph.runtime.postMessage("未能读取头盔事件，请长按头盔按键确认取消")
+                    null
                 }
-                currentState = current.copy(stage = EmergencyStage.CANCELLED, secondsLeft = 0, detail = "已确认安全，本次不会发送求救短信", canCancel = false)
+                record?.hardwareIdentity()?.let { hardware -> cancelHardware(hardware) }
+                val detail = when (saved) {
+                    CancellationStorage.DATABASE -> "已确认安全，本次不会发送求救短信"
+                    CancellationStorage.PREFERENCES -> "已取消倒计时，事故历史将在存储恢复后更新"
+                    CancellationStorage.UNAVAILABLE -> "本次倒计时已停止，但取消记录未保存。请检查存储和头盔，重启后可能恢复提醒。"
+                }
+                currentState = current.copy(stage = EmergencyStage.CANCELLED, secondsLeft = 0, detail = detail, canCancel = false)
                 notifyState()
                 releaseWakeLock()
+                if (saved != CancellationStorage.DATABASE) context.appGraph.runtime.postMessage(detail)
+                if (!current.isSimulation) {
+                    val count = preferences.incrementFalseAlarmCount()
+                    val mode = preferences.sensitivityMode.first()
+                    context.appGraph.thresholdSync.reportFalseAlarm(mode, count, record?.peakAccelerationG ?: 0f)
+                }
             }
         }
     }
 
-    fun sendNow(eventId: Long? = null) {
+    fun sendNow(eventId: Long? = _state.value.eventId) {
         scope.launch {
             mutex.withLock {
                 val current = _state.value
-                if (current.stage != EmergencyStage.COUNTDOWN || (eventId != null && eventId >= 0 && current.eventId != eventId)) return@withLock
+                if (!current.acceptsCountdownAction(eventId)) return@withLock
                 sendImmediately = true
             }
         }
@@ -201,12 +224,22 @@ class IncidentCoordinator(
             mutex.withLock {
                 if (_state.value.stage in ACTIVE_STAGES) return@withLock
                 val pending = database.accidents().pending() ?: return@withLock
+                if (pending.stage == EmergencyStage.COUNTDOWN.name &&
+                    cancelledBeforeRestart(pending.eventId, pending.stage, preferences.uncommittedCancellations.first())) {
+                    val reconciled = persistCancellation {
+                        database.accidents().updateStage(pending.eventId, EmergencyStage.CANCELLED.name, "用户确认安全并取消")
+                    }
+                    if (reconciled) preferences.rememberCancellation(pending.eventId, pending = false)
+                    pending.hardwareIdentity()?.let { cancelHardware(it) }
+                    return@withLock
+                }
+                if (currentState.eventId == pending.eventId && currentState.stage == EmergencyStage.CANCELLED) return@withLock
                 val candidate = pending.toCandidate()
-                val restoredRemaining = (pending.countdownDeadlineMs - System.currentTimeMillis()).coerceIn(0L, 30_000L)
+                val restoredRemaining = remainingCountdownMs(pending.countdownDeadlineMs, System.currentTimeMillis())
                 val restoredStage = runCatching { EmergencyStage.valueOf(pending.stage) }.getOrDefault(EmergencyStage.FAILED)
                 currentState = EmergencyUiState(
                     restoredStage, pending.eventId,
-                    (restoredRemaining / 1_000L).toInt(),
+                    countdownSecondsLeft(restoredRemaining),
                     pending.confidence, "恢复上次未完成的事故处理", pending.stage == EmergencyStage.COUNTDOWN.name,
                     pending.isSimulation
                 )
@@ -214,13 +247,15 @@ class IncidentCoordinator(
                 notifyState()
                 acquireWakeLock()
                 activeJob = launchProcessing(candidate.eventId) {
-                    if (pending.stage == EmergencyStage.COUNTDOWN.name) {
-                        runCountdown(candidate, System.currentTimeMillis() + restoredRemaining)
-                    } else if (pending.stage == EmergencyStage.SENDING.name && database.smsParts().forEvent(pending.eventId).any { it.kind == "SENT" }) {
-                        // The platform may already have sent these parts before process death.
-                        // Resume receipts instead of issuing a second sendMultipartTextMessage.
-                        awaitSmsResults(pending.eventId, pending.locationFix())
-                    } else dispatch(candidate)
+                    val hasPlan = !pending.isSimulation && restoredStage == EmergencyStage.SENDING &&
+                        database.smsParts().forEvent(pending.eventId).any { it.kind == "SENT" }
+                    when (recoveryStep(restoredStage, pending.isSimulation, hasPlan)) {
+                        RecoveryStep.COUNTDOWN -> runCountdown(candidate, pending.countdownDeadlineMs)
+                        RecoveryStep.SIMULATION -> finish(candidate.eventId, EmergencyStage.SIMULATED, "演练完成：定位与短信均未真实执行", null)
+                        // A persisted plan may already have reached the modem. Never resubmit.
+                        RecoveryStep.RECEIPTS -> awaitSmsResults(pending.eventId, pending.locationFix())
+                        RecoveryStep.DISPATCH -> dispatch(candidate)
+                    }
                 }
             }
         }
@@ -231,8 +266,8 @@ class IncidentCoordinator(
             block()
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (error: Throwable) {
-            val detail = "事故处理发生异常：${error.message ?: error.javaClass.simpleName}。请立即手动联系紧急联系人。"
+        } catch (_: Exception) {
+            val detail = "事故处理发生异常，请立即手动联系紧急联系人。"
             runCatching { database.accidents().updateStage(eventId, EmergencyStage.FAILED.name, detail) }
             currentState = _state.value.copy(
                 stage = EmergencyStage.FAILED,
@@ -248,15 +283,15 @@ class IncidentCoordinator(
     }
 
     private suspend fun runCountdown(candidate: IncidentCandidate, wallDeadlineMs: Long) {
-        val remainingAtStart = (wallDeadlineMs - System.currentTimeMillis()).coerceAtLeast(0)
+        val remainingAtStart = remainingCountdownMs(wallDeadlineMs, System.currentTimeMillis())
         val elapsedDeadline = android.os.SystemClock.elapsedRealtime() + remainingAtStart
         while (true) {
             val leftMs = elapsedDeadline - android.os.SystemClock.elapsedRealtime()
             if (leftMs <= 0 || sendImmediately) break
-            val seconds = ((leftMs + 999) / 1_000).toInt()
+            val seconds = countdownSecondsLeft(leftMs)
             currentState = _state.value.copy(secondsLeft = seconds)
             notifyState()
-            delay(250)
+            delay(minOf(250L, leftMs))
         }
         if (candidate.isSimulation) {
             database.accidents().updateStage(candidate.eventId, EmergencyStage.SIMULATED.name, "模拟演练完成，未发送短信")
@@ -335,25 +370,40 @@ class IncidentCoordinator(
                 submitted.isNotEmpty() && submitted.none { it.state == SmsPartState.QUEUED.name }
             }
         }
-        database.smsParts().markQueuedTimedOut(eventId, "20 秒内未收到系统回执")
-        val results = database.smsParts().forEvent(eventId).filter { it.kind == "SENT" }
-        val accepted = results.count { it.state == SmsPartState.SUBMITTED.name }
-        val total = results.size
-        val finalStage = when {
-            total == 0 || accepted == 0 -> EmergencyStage.FAILED
-            accepted == total -> EmergencyStage.SENT
-            else -> EmergencyStage.PARTIAL_SUCCESS
-        }
-        val detail = when (finalStage) {
-            EmergencyStage.SENT -> "全部 $total 个短信分段已由运营商接受；送达状态将在历史记录中继续更新"
-            EmergencyStage.PARTIAL_SUCCESS -> "$accepted/$total 个短信分段已提交，部分发送失败；请尝试电话求助"
-            else -> {
-                val failure = results.firstOrNull { it.state == SmsPartState.FAILED.name }?.detail
-                val reason = failure ?: "未收到短信提交成功回执"
-                "$reason。请检查系统短信确认，并立即手动拨打紧急电话。"
+        mutex.withLock {
+            val summary = database.withTransaction {
+                database.smsParts().markQueuedTimedOut(eventId, "20 秒内未收到系统回执")
+                val result = submissionSummary(database.smsParts().forEvent(eventId))
+                database.accidents().complete(eventId, result.stage.name, result.detail, fix?.latitude,
+                    fix?.longitude, fix?.accuracyMeters, fix?.timeMs, fix?.provider)
+                result
             }
+            currentState = _state.value.copy(stage = summary.stage, detail = summary.detail, canCancel = false)
+            notifyState()
+            releaseWakeLock()
         }
-        finish(eventId, finalStage, detail, fix)
+    }
+
+    // Serialize publication as well as the Room writes with timeout settlement. Never resend.
+    internal suspend fun recordReceipt(receipt: SmsReceipt) = mutex.withLock {
+        val eventId = receipt.eventId
+        val summary = database.withTransaction {
+            val incident = database.accidents().byId(eventId) ?: return@withTransaction null
+            if (incident.isSimulation || incident.stage !in setOf("SENDING", "SENT", "PARTIAL_SUCCESS", "FAILED")) {
+                return@withTransaction null
+            }
+            val parts = database.smsParts()
+            val updated = receipt.applyTo(parts.forEvent(eventId), System.currentTimeMillis()) ?: return@withTransaction null
+            parts.upsert(updated)
+            if (!needsLateSummary(receipt.kind, incident.stage)) return@withTransaction null
+            val result = submissionSummary(parts.forEvent(eventId))
+            database.accidents().updateStage(eventId, result.stage.name, result.detail)
+            result
+        }
+        if (summary != null && currentState.eventId == eventId && needsLateSummary(receipt.kind, currentState.stage.name)) {
+            currentState = currentState.copy(stage = summary.stage, detail = summary.detail)
+            notifyState()
+        }
     }
 
     private suspend fun finish(eventId: Long, stage: EmergencyStage, detail: String, fix: LocationFix?) {

@@ -42,8 +42,10 @@ object HelmetAudioProtocol {
     const val STATUS_START_REJECTED: Int = 11
     const val STATUS_EXPIRED: Int = 12
 
-    fun requiredBlocksForBuffer(bufferMs: Int, sampleRate: Int = SAMPLE_RATE_HZ, blockSamples: Int = BLOCK_SAMPLES): Int =
-        ceil(bufferMs.toDouble() * sampleRate / 1_000.0 / blockSamples).toInt()
+    fun requiredBlocksForBuffer(bufferMs: Int, sampleRate: Int = SAMPLE_RATE_HZ, blockSamples: Int = BLOCK_SAMPLES): Int {
+        require(bufferMs > 0 && sampleRate > 0 && blockSamples > 0)
+        return ceil(bufferMs.toDouble() * sampleRate / 1_000.0 / blockSamples).toInt()
+    }
 
     /** For 800 ms, 16 kHz, 256 samples/block this intentionally returns 50, not 32. */
     fun minimumInitialAuthorizationThrough(firstSequence: Int, bufferMs: Int = DEFAULT_START_BUFFER_MS): Int =
@@ -143,7 +145,7 @@ object HelmetAudioProtocol {
             .put(CODEC_IMA_ADPCM_BLOCK_V1.toByte()).put(1)
             .putShort(SAMPLE_RATE_HZ.toShort()).putInt(totalSamples.toInt())
             .putShort(totalBlocks.toShort()).putShort(BLOCK_SAMPLES.toShort())
-            .putInt(totalEncodedBytes.toInt()).putShort(startBufferMs.coerceIn(100, 5_000).toShort())
+            .putInt(totalEncodedBytes.toInt()).putShort(startBufferMs.coerceIn(DEFAULT_START_BUFFER_MS, 5_000).toShort())
             .putShort(expiryAfterAcceptMs.coerceIn(1_000, 60_000).toShort())
             .put(priority.coerceIn(0, 100).toByte()).put(volume.coerceIn(0, 100).toByte())
             .putInt(wholeCrc32.toInt()).array()
@@ -182,7 +184,7 @@ data class AudioDataPacket(
 
 object Crc16Ccitt {
     fun compute(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size): Int {
-        require(offset >= 0 && length >= 0 && offset + length <= bytes.size)
+        require(offset >= 0 && length >= 0 && offset <= bytes.size - length)
         var crc = 0xffff
         for (i in offset until offset + length) {
             crc = crc xor ((bytes[i].toInt() and 0xff) shl 8)
@@ -246,12 +248,16 @@ data class AudioSendClaim(val blockIndex: Int, val sequence: Int, val retransmis
 class ReliableAudioSendCursor(
     private val totalBlocks: Int,
     private val maximumRetriesPerBlock: Int = 3,
+    private val firstSequence: Int = 0,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
     init { require(totalBlocks in 1..0xffff && maximumRetriesPerBlock >= 1) }
 
     private var authorizedThrough: Int? = null
     private var nextFreshIndex = 0
+    val sentCount: Int @Synchronized get() = nextFreshIndex
+    @Volatile var exhausted = false
+        private set
     private var highestAcknowledgedIndex = 0
     private var retransmitIndex: Int? = null
     private var lastRequestedGapIndex: Int? = null
@@ -268,10 +274,12 @@ class ReliableAudioSendCursor(
     /** Returns false when a receiver repeatedly requests the same missing block beyond the retry limit. */
     @Synchronized
     fun onStatus(code: Int, expectedSequence: Int): Boolean {
-        val expectedIndex = expectedSequence and 0xffff
+        if (exhausted) return false
+        val expectedIndex = Sequence16.forwardDistance(firstSequence, expectedSequence)
         if (expectedIndex > highestAcknowledgedIndex && expectedIndex <= nextFreshIndex) {
             highestAcknowledgedIndex = expectedIndex
             lastRequestedGapIndex = null
+            retransmitIndex = retransmitIndex?.let { maxOf(it, expectedIndex).takeIf { i -> i < nextFreshIndex } }
         }
         val requestsRetransmit = code == HelmetAudioProtocol.STATUS_SEQUENCE_GAP || code == HelmetAudioProtocol.STATUS_UNDERRUN
         if (!requestsRetransmit || expectedIndex >= nextFreshIndex || expectedIndex < highestAcknowledgedIndex) {
@@ -280,24 +288,33 @@ class ReliableAudioSendCursor(
         if (lastRequestedGapIndex == expectedIndex && (retransmitIndex != null || nowMs() - lastRetryMs < 500)) return true
         lastRetryMs = nowMs()
         lastRequestedGapIndex = expectedIndex
-        retries[expectedIndex]++
-        if (retries[expectedIndex] > maximumRetriesPerBlock) return false
+        if (retries[expectedIndex] >= maximumRetriesPerBlock) {
+            exhausted = true
+            return false
+        }
         retransmitIndex = expectedIndex
         return true
     }
 
     @Synchronized
     fun nextClaim(): AudioSendClaim? {
+        if (exhausted) return null
         retransmitIndex?.let { index ->
             if (index < nextFreshIndex) {
+                // Charge each actual retransmission, including every block in a suffix.
+                if (retries[index] >= maximumRetriesPerBlock) {
+                    exhausted = true
+                    return null
+                }
+                retries[index]++
                 retransmitIndex = if (index + 1 < nextFreshIndex) index + 1 else null
-                return AudioSendClaim(index, index and 0xffff, true)
+                return AudioSendClaim(index, Sequence16.add(firstSequence, index), true)
             }
             retransmitIndex = null
         }
         if (nextFreshIndex >= totalBlocks) return null
         val frontier = authorizedThrough ?: return null
-        val sequence = nextFreshIndex and 0xffff
+        val sequence = Sequence16.add(firstSequence, nextFreshIndex)
         if (!Sequence16.isAtOrBefore(sequence, frontier)) return null
         return AudioSendClaim(nextFreshIndex, sequence, false).also { nextFreshIndex++ }
     }
