@@ -67,6 +67,26 @@ fun GuardApp(
     val navController = rememberNavController()
     val backStack by navController.currentBackStackEntryAsState()
     val route = backStack?.destination?.route
+    val navigateTopLevel: (String) -> Unit = { targetRoute ->
+        if (route != targetRoute) {
+            if (targetRoute == "home") {
+                val popped = navController.popBackStack("home", inclusive = false)
+                if (!popped) {
+                    navController.navigate("home") {
+                        popUpTo(navController.graph.findStartDestination().id) { inclusive = false }
+                        launchSingleTop = true
+                        restoreState = false
+                    }
+                }
+            } else {
+                navController.navigate(targetRoute) {
+                    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                    launchSingleTop = true
+                    restoreState = true
+                }
+            }
+        }
+    }
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(graph) {
         graph.runtime.messages.collect { snackbarHostState.showSnackbar(it) }
@@ -93,13 +113,7 @@ fun GuardApp(
                             val selected = route == item.route
                             NavigationBarItem(
                                 selected = selected,
-                                onClick = {
-                                    navController.navigate(item.route) {
-                                        popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                                        launchSingleTop = true
-                                        restoreState = true
-                                    }
-                                },
+                                onClick = { navigateTopLevel(item.route) },
                                 icon = { Icon(item.icon, null) },
                                 label = { Text(item.label, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium) },
                                 colors = itemColors
@@ -117,7 +131,7 @@ fun GuardApp(
                     requestCorePermissions,
                     startMonitoring,
                     stopMonitoring,
-                    { navController.navigate("telemetry") },
+                    { navigateTopLevel("telemetry") },
                     { navController.navigate("contacts") },
                     runServiceAction
                 )

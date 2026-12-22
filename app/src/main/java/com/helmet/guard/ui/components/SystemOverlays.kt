@@ -120,7 +120,7 @@ fun AppUpdateDialog(graph: AppGraph) {
         }
         is UpdateUiState.Downloading -> {
             AlertDialog(
-                onDismissRequest = {},
+                onDismissRequest = { graph.updater.cancelDownload() },
                 shape = RoundedCornerShape(26.dp),
                 title = { Text("正在下载 v${state.info.versionName}", fontWeight = FontWeight.Bold) },
                 text = {

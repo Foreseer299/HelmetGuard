@@ -54,6 +54,7 @@ class AppUpdateManager(private val context: Context) {
 
     private var dismissedVersionInSession: String? = null
     private var downloadJob: Job? = null
+    @Volatile private var activeConnection: HttpURLConnection? = null
     private val work = UpdateWork()
 
     companion object {
@@ -147,20 +148,43 @@ class AppUpdateManager(private val context: Context) {
         }
     }
 
-    fun dismissForSession() = synchronized(work) {
-        val cur = _state.value
-        if (cur is UpdateUiState.Available) dismissedVersionInSession = cur.info.versionName
-        if (cur !is UpdateUiState.Downloading) {
+    fun dismissForSession() {
+        val isDownloading = synchronized(work) { _state.value is UpdateUiState.Downloading }
+        if (isDownloading) {
+            cancelDownload()
+            return
+        }
+        synchronized(work) {
+            when (val cur = _state.value) {
+                is UpdateUiState.Available -> dismissedVersionInSession = cur.info.versionName
+                is UpdateUiState.ReadyToInstall -> dismissedVersionInSession = cur.info.versionName
+                is UpdateUiState.Error -> cur.info?.let { dismissedVersionInSession = it.versionName }
+                UpdateUiState.Idle, UpdateUiState.Checking, is UpdateUiState.Downloading -> Unit
+            }
             work.next()
             _state.value = UpdateUiState.Idle
         }
     }
 
-    fun cancelDownload() = synchronized(work) {
-        work.next()
-        downloadJob?.cancel()
-        downloadJob = null
-        _state.value = UpdateUiState.Idle
+    fun cancelDownload() {
+        val connToClose: HttpURLConnection?
+        synchronized(work) {
+            when (val cur = _state.value) {
+                is UpdateUiState.Downloading -> dismissedVersionInSession = cur.info.versionName
+                is UpdateUiState.ReadyToInstall -> dismissedVersionInSession = cur.info.versionName
+                is UpdateUiState.Available -> dismissedVersionInSession = cur.info.versionName
+                else -> Unit
+            }
+            work.next()
+            downloadJob?.cancel()
+            downloadJob = null
+            connToClose = activeConnection
+            activeConnection = null
+            _state.value = UpdateUiState.Idle
+        }
+        if (connToClose != null) {
+            scope.launch { runCatching { connToClose.disconnect() } }
+        }
     }
 
     fun downloadAndInstall(info: ReleaseUpdateInfo) = synchronized(work) {
@@ -318,6 +342,7 @@ class AppUpdateManager(private val context: Context) {
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "HelmetGuard-Android/${BuildConfig.VERSION_NAME}")
             }
+            activeConnection = conn
             try {
                 val code = conn.responseCode
                 if (code in listOf(301, 302, 303, 307, 308)) {
@@ -344,6 +369,7 @@ class AppUpdateManager(private val context: Context) {
                 }
                 return
             } finally {
+                if (activeConnection === conn) activeConnection = null
                 conn.disconnect()
             }
         }
