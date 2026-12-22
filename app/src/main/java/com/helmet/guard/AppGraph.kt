@@ -123,6 +123,10 @@ class AppGraph(context: Context) {
                 put("sampleAgeMs", android.os.SystemClock.elapsedRealtime() - sample.receivedElapsedMs)
                 put("imuHealthy", sample.imuHealthy); put("calibrated", sample.calibrated)
                 put("accelerationG", sample.accelerationG); put("angularSpeedDps", sample.angularSpeedDps)
+                put("powerReported", sample.powerReported); put("powerValid", sample.powerValid)
+                put("voltageMv", sample.voltageMv ?: org.json.JSONObject.NULL)
+                put("currentMa", sample.currentMa ?: org.json.JSONObject.NULL)
+                put("powerMw", sample.powerMw ?: org.json.JSONObject.NULL)
             }
             put("phase", connection.phase.name); put("mtu", connection.mtu)
             put("decoderSupported", cap?.decoderSupported); put("outputReady", cap?.outputReady)

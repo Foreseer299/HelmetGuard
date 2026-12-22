@@ -77,4 +77,36 @@ class DatabaseMigrationTest {
             }
         } finally { context.deleteDatabase(name) }
     }
+
+    @Test fun upgradingToV5PreservesSamplesAndAddsPowerColumns() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "migration-v5-regression.db"
+        context.deleteDatabase(name)
+        fun open(version: Int) = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context).name(name).callback(
+                object : SupportSQLiteOpenHelper.Callback(version) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE telemetry_samples(id INTEGER PRIMARY KEY NOT NULL, sessionId INTEGER NOT NULL)")
+                        db.execSQL("INSERT INTO telemetry_samples VALUES (19, 3)")
+                    }
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                        GuardDatabase.MIGRATION_4_5.migrate(db)
+                    }
+                }
+            ).build()
+        )
+        try {
+            open(4).use { it.writableDatabase }
+            open(5).use { helper ->
+                helper.writableDatabase.query("SELECT sessionId, powerValid, voltageMv, currentMa, powerMw FROM telemetry_samples WHERE id=19").use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals(3, c.getInt(0))
+                    assertTrue(c.isNull(1))
+                    assertTrue(c.isNull(2))
+                    assertTrue(c.isNull(3))
+                    assertTrue(c.isNull(4))
+                }
+            }
+        } finally { context.deleteDatabase(name) }
+    }
 }

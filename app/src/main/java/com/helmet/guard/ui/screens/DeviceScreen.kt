@@ -38,6 +38,7 @@ import com.helmet.guard.ui.theme.GuardCyan
 import com.helmet.guard.ui.theme.GuardGreen
 import com.helmet.guard.ui.theme.GuardOrange
 import com.helmet.guard.ui.theme.GuardPurple
+import com.helmet.guard.ui.theme.GuardRed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -406,7 +407,12 @@ private data class DeviceHealthUiSnapshot(
     val imuHealthy: Boolean,
     val calibrated: Boolean,
     val hasLiveStream: Boolean,
-    val loss: Long
+    val loss: Long,
+    val powerReported: Boolean,
+    val powerValid: Boolean,
+    val powerSummary: String,
+    val batteryValid: Boolean,
+    val batteryPercent: Int
 )
 
 @Composable
@@ -441,7 +447,12 @@ private fun DeviceHealthCard(
                 imuHealthy = live?.imuHealthy == true,
                 calibrated = live?.calibrated == true,
                 hasLiveStream = live != null,
-                loss = loss
+                loss = loss,
+                powerReported = live?.powerReported == true,
+                powerValid = live?.powerValid == true,
+                powerSummary = live?.formattedPowerSummary().orEmpty(),
+                batteryValid = live?.batteryValid == true,
+                batteryPercent = live?.batteryPercent ?: 0
             )
         }
     }
@@ -467,6 +478,19 @@ private fun DeviceHealthCard(
                 snapshot.calibrated -> "静止基准有效"
                 else -> "请平放头盔执行校准"
             }
+        )
+        RefinedDivider()
+        val (powerPillText, powerPillColor, powerDetail) = when {
+            !snapshot.hasLiveStream -> Triple("待检查", GuardOrange, "连接后核验 0x40 电压与分流电流")
+            snapshot.powerReported && snapshot.powerValid -> Triple("正常", GuardGreen, "0x40 正常 · ${snapshot.powerSummary}")
+            snapshot.powerReported -> Triple("异常", GuardRed, "INA219 (0x40) 通信异常或量程溢出")
+            snapshot.batteryValid -> Triple("基础上报", GuardCyan, "已上报电量 ${snapshot.batteryPercent}% · 扩展 28B 帧后显示电压与电流")
+            else -> Triple("待上报", GuardOrange, "当前为 24B 基础帧，未携带 0x40 功率字段")
+        }
+        RefinedRow(
+            title = "功率检测 (INA219)",
+            detail = powerDetail,
+            trailing = { StatusPill(powerPillText, powerPillColor) }
         )
         RefinedDivider()
         CheckLine(

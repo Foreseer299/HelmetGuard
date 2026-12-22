@@ -636,6 +636,15 @@ private fun TelemetryAttitudeAndFeatures(graph: AppGraph) {
         FeatureRow("姿态变化角", "%.1f°".format(detector.features.orientationChangeDeg))
         FeatureRow("碰撞前运动分", "%.2f".format(detector.features.preImpactMotionScore))
         FeatureRow("碰撞后方差 / RMS", "%.3f / %.1f".format(detector.features.postImpactAccVariance, detector.features.postImpactGyroRms))
+        FeatureRow(
+            "供电与功率 (INA219)",
+            when {
+                liveSample == null -> "--"
+                liveSample.powerReported && liveSample.powerValid -> liveSample.formattedPowerSummary()
+                liveSample.powerReported -> "0x40 通信异常"
+                else -> "24B 基础帧（待固件上报）"
+            }
+        )
     }
 }
 

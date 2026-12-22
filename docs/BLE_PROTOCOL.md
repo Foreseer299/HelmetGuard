@@ -69,15 +69,15 @@ AA 55 01 03 08 01 02 0F
 
 | type | 名称 | payload | 传输特征 |
 |---:|---|---|---|
-| `0x01` | Telemetry | 固定 24 字节 | FFF1 |
+| `0x01` | Telemetry | 24 字节（基础）或 28 / 30 字节（含 INA219 功率） | FFF1 |
 | `0x02` | Incident | 固定 16 字节 | FFF2 |
 | `0x03` | Button | 固定 1 字节 | FFF2 |
 | `0x04` | Command | 可变 | App 写 FFF3 |
-| `0x05` | Heartbeat | 保留 | FFF2 |
+| `0x05` | Heartbeat / Power | 可选 10 / 12 字节（1Hz 独立功率心跳） | FFF2 或 FFF1 |
 
 `0x04` 当前用于 App→头盔命令。固件没有在 FFF2 返回通用命令应答，App 也不会把“写入 GATT 成功”误当成业务 ACK。`0x05` 保留，当前 App 只校验/分帧后忽略。
 
-## 5. Telemetry payload（24 字节）
+## 5. Telemetry payload（24 字节基础 / 28 或 30 字节 INA219 功率扩展）
 
 | payload 偏移 | 类型 | 含义 | 缩放 |
 |---:|---|---|---:|
@@ -93,13 +93,19 @@ AA 55 01 03 08 01 02 0F
 | 20 | int16 | Yaw | 1/10 ° |
 | 22 | uint8 | 电量百分比 | 0–100 |
 | 23 | uint8 | 状态 flags | 位定义如下 |
+| 24（扩展 28/30B） | uint16 | 电池端估算电压 `voltageMv` | 1 mV（如 `3894` = `3.894 V`） |
+| 26（扩展 28/30B） | int16 | 分流电流 `currentDeciMa` | 0.1 mA（如 `552` = `55.2 mA`，正=放电，负=充电） |
+| 28（可选 30B） | int16 | 整机功率 `powerMw`（28B 模式由 App 按 `V×I` 自动算） | 1 mW |
 
 状态位：
 
-- bit0：IMU 正常
-- bit1：陀螺仪已校准
-- bit2：电量读数有效
-- bit3–7：保留，发送 0
+- bit0 (`0x01`)：IMU 正常
+- bit1 (`0x02`)：陀螺仪已校准
+- bit2 (`0x04`)：电池电量百分比有效（`2.80 V < V < 4.35 V` 电池独立供电区间；USB 台架拔电池时置 `0`）
+- bit3 (`0x08`)：**INA219 (`0x40`) 功率检测有效**（`0x40` 通信正常且无溢出；即使台架拔下电池导致 `bit2=0`，只要 `0x40` 读数正常仍可置 `bit3=1`）
+- bit4–7：保留，发送 0
+
+详细 C++ 接入代码与云端 JSON 规范见 [POWER_INTERFACE_SPEC.md](POWER_INTERFACE_SPEC.md)。
 
 偏移 16/18/20 不是温度或备用字段，偏移 22 也不是 RSSI。RSSI 由 Android 扫描结果获得，不属于遥测 payload。App 使用三轴计算合加速度/合角速度，同时直接显示姿态角。
 

@@ -311,6 +311,32 @@ object GuardIcons {
         }
     }
 
+    val Power: ImageVector by lazy {
+        vector("Power") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4.2f, 17.2f)
+                curveTo(2.9f, 14.1f, 3.8f, 10.1f, 6.4f, 7.6f)
+                curveTo(9.5f, 4.5f, 14.5f, 4.5f, 17.6f, 7.6f)
+                curveTo(20.2f, 10.1f, 21.1f, 14.1f, 19.8f, 17.2f)
+                moveTo(12f, 14.8f)
+                lineTo(16.1f, 10.2f)
+                moveTo(13.6f, 14.8f)
+                curveTo(13.6f, 15.7f, 12.9f, 16.4f, 12f, 16.4f)
+                curveTo(11.1f, 16.4f, 10.4f, 15.7f, 10.4f, 14.8f)
+                curveTo(10.4f, 13.9f, 11.1f, 13.2f, 12f, 13.2f)
+                curveTo(12.9f, 13.2f, 13.6f, 13.9f, 13.6f, 14.8f)
+                close()
+                moveTo(7.2f, 18.5f)
+                lineTo(16.8f, 18.5f)
+            }
+        }
+    }
+
     private fun vector(name: String, block: ImageVector.Builder.() -> Unit): ImageVector =
         ImageVector.Builder(
             name = name,

@@ -86,6 +86,7 @@ class HelmetBleClient(private val context: Context) : AudioTransport {
     private val operations = ArrayDeque<QueuedOperation>()
     private val operationGeneration = OperationGeneration()
     private var operationTimeout: Job? = null
+    @Volatile private var latestPowerHeartbeat: PowerHeartbeatSnapshot? = null
 
     private val incompatibleAddresses = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val failedAutoAttachAddresses = java.util.Collections.synchronizedSet(mutableSetOf<String>())
@@ -293,6 +294,7 @@ class HelmetBleClient(private val context: Context) : AudioTransport {
         closeCurrentGatt()
         telemetryDecoder.reset()
         eventDecoder.reset()
+        latestPowerHeartbeat = null
         _audioCapabilities.value = null
         sequenceTracker.resetConnection()
         val resolvedName = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
@@ -642,7 +644,18 @@ class HelmetBleClient(private val context: Context) : AudioTransport {
             if (frame.version != HelmetProtocol.VERSION) return@forEachIndexed
             _packetLoss.value = sequenceTracker.accept(frame.sequence)
             when (frame.type) {
-                HelmetProtocol.TYPE_TELEMETRY -> HelmetFrameCodec.telemetry(frame, monotonicElapsed + index, baseWallMs + index)?.let {
+                HelmetProtocol.TYPE_HEARTBEAT -> {
+                    HelmetFrameCodec.powerHeartbeat(frame, monotonicElapsed + index)?.let { hb ->
+                        latestPowerHeartbeat = hb
+                    }
+                }
+                HelmetProtocol.TYPE_TELEMETRY -> HelmetFrameCodec.telemetry(frame, monotonicElapsed + index, baseWallMs + index)?.let { rawSample ->
+                    val cachedPower = latestPowerHeartbeat?.takeIf { hb ->
+                        rawSample.receivedElapsedMs - hb.receivedElapsedMs in 0..5_000
+                    }
+                    val it = if (!rawSample.powerReported && cachedPower != null) {
+                        HelmetFrameCodec.overlayPowerHeartbeat(rawSample, cachedPower)
+                    } else rawSample
                     val prev = _state.value
                     val nextPhase = if (progress.ready) ConnectionPhase.READY else prev.phase
                     val nextBattery = if (it.batteryValid) it.batteryPercent else null
@@ -761,6 +774,7 @@ class HelmetBleClient(private val context: Context) : AudioTransport {
         gatt = null
         telemetryDecoder.reset()
         eventDecoder.reset()
+        latestPowerHeartbeat = null
         _audioCapabilities.value = null
         _state.value = _state.value.copy(phase = ConnectionPhase.DISCONNECTED, message = message)
         if (currentAttemptAutoAttached) {
@@ -785,6 +799,7 @@ class HelmetBleClient(private val context: Context) : AudioTransport {
         runCatching { active?.close() }
         telemetryDecoder.reset()
         eventDecoder.reset()
+        latestPowerHeartbeat = null
         _audioCapabilities.value = null
         _state.value = _state.value.copy(
             phase = if (targetAddress == null) ConnectionPhase.UNBOUND else ConnectionPhase.DISCONNECTED,
@@ -813,6 +828,7 @@ class HelmetBleClient(private val context: Context) : AudioTransport {
         targetAddress = null
         telemetryDecoder.reset()
         eventDecoder.reset()
+        latestPowerHeartbeat = null
         _audioCapabilities.value = null
         _state.value = _state.value.copy(phase = ConnectionPhase.ERROR, message = message)
     }
@@ -833,6 +849,7 @@ class HelmetBleClient(private val context: Context) : AudioTransport {
     private fun closeCurrentGatt() {
         connectionTimeout?.cancel()
         connectedElapsedMs = 0L
+        latestPowerHeartbeat = null
         val old = gatt
         gatt = null
         runCatching { old?.close() }

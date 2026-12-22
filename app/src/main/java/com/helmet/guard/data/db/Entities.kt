@@ -61,7 +61,11 @@ data class TelemetrySampleEntity(
     val postImpactGyroRms: Float? = null,
     val alarmTriggered: String? = null,
     val eventTag: String? = null,
-    val eventMarkerId: Int? = null
+    val eventMarkerId: Int? = null,
+    val powerValid: Boolean? = null,
+    val voltageMv: Int? = null,
+    val currentMa: Float? = null,
+    val powerMw: Float? = null
 )
 
 @Entity(tableName = "accidents", indices = [Index("detectedAtMs"), Index(value = ["hardwareDeviceId", "hardwareEventId"], unique = true)])

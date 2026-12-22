@@ -351,4 +351,30 @@ class RecorderSerializationTest {
         assertNull(details.peakAcceleration)
         assertTrue(details.gyro.isEmpty())
     }
+
+    @Test fun csvExportsIna219PowerColumnsWhenReported() = runTest {
+        val recorder = recorder()
+        val id = recorder.begin()
+        recorder.record(
+            TelemetrySample.STATIC.copy(
+                powerReported = true,
+                powerValid = true,
+                voltageMv = 3894,
+                currentMa = 55.2f,
+                powerMw = 215.0f
+            ),
+            DetectorSnapshot()
+        )
+        val csv = StringBuilder()
+        assertTrue(recorder.writeCsv(id, csv))
+        val lines = csv.lines().filter { it.isNotBlank() }
+        assertEquals(2, lines.size)
+        val headers = lines[0].split(",")
+        val values = lines[1].split(",")
+        val map = headers.zip(values).toMap()
+        assertEquals("true", map["powerValid"])
+        assertEquals("3894", map["voltageMv"])
+        assertEquals("55.2", map["currentMa"])
+        assertEquals("215.0", map["powerMw"])
+    }
 }

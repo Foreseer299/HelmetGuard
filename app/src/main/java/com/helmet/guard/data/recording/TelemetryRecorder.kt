@@ -241,7 +241,11 @@ class TelemetryRecorder internal constructor(
                 jerkGps = jerk.takeIf { c.acceleration },
                 preImpactMotion = detector.features.preImpactMotionScore.takeIf { c.detectorFeatures },
                 postImpactGyroRms = detector.features.postImpactGyroRms.takeIf { c.detectorFeatures },
-                alarmTriggered = alarmTriggered
+                alarmTriggered = alarmTriggered,
+                powerValid = sample.powerValid.takeIf { c.deviceState && sample.powerReported },
+                voltageMv = sample.voltageMv.takeIf { c.deviceState && sample.powerReported && sample.powerValid },
+                currentMa = sample.currentMa.takeIf { c.deviceState && sample.powerReported && sample.powerValid },
+                powerMw = sample.powerMw.takeIf { c.deviceState && sample.powerReported && sample.powerValid }
             )
             previousSample = sample
             pending += row
@@ -458,7 +462,7 @@ class TelemetryRecorder internal constructor(
         var label = ""
         return readSnapshot(sessionId, { session ->
             label = session.label
-            writer.appendLine("receivedAtMs,deviceTimestampMs,sequence,sessionLabel,eventTag,eventMarkerId,wouldTriggerAlarm,alarmTriggerSource,ax,ay,az,totalAccG,linearAccG,jerkGps,gx,gy,gz,totalGyroDps,roll,pitch,yaw,battery,batteryValid,imuHealthy,calibrated,detectorStage,confidence,impactPeakG,orientationChangeDeg,preImpactMotion,postImpactGyroRms,rejection")
+            writer.appendLine("receivedAtMs,deviceTimestampMs,sequence,sessionLabel,eventTag,eventMarkerId,wouldTriggerAlarm,alarmTriggerSource,ax,ay,az,totalAccG,linearAccG,jerkGps,gx,gy,gz,totalGyroDps,roll,pitch,yaw,battery,batteryValid,powerValid,voltageMv,currentMa,powerMw,imuHealthy,calibrated,detectorStage,confidence,impactPeakG,orientationChangeDeg,preImpactMotion,postImpactGyroRms,rejection")
         }) { r ->
             val wouldTrigger = !r.alarmTriggered.isNullOrBlank()
             writer.appendLine(listOf(
@@ -468,6 +472,7 @@ class TelemetryRecorder internal constructor(
                 r.ax, r.ay, r.az, r.accelerationG, r.linearAccG, r.jerkGps,
                 r.gx, r.gy, r.gz, r.angularSpeedDps,
                 r.roll, r.pitch, r.yaw, r.batteryPercent, r.batteryValid,
+                r.powerValid, r.voltageMv, r.currentMa, r.powerMw,
                 r.imuHealthy, r.calibrated, r.detectorStage, r.detectorConfidence,
                 r.impactPeakG, r.orientationChangeDeg, r.preImpactMotion, r.postImpactGyroRms,
                 r.rejection

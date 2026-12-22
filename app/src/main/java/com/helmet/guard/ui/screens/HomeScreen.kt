@@ -300,7 +300,6 @@ fun HomeScreen(
 @Composable
 private fun HomeLiveMetrics(graph: AppGraph, bleReady: Boolean) {
     val sample by graph.runtime.telemetry.collectAsState()
-    val detector by graph.runtime.detector.collectAsState()
     var expiryTick by remember { mutableStateOf(0L) }
 
     LaunchedEffect(sample?.receivedElapsedMs) {
@@ -313,6 +312,14 @@ private fun HomeLiveMetrics(graph: AppGraph, bleReady: Boolean) {
     val now = maxOf(SystemClock.elapsedRealtime(), sample?.receivedElapsedMs ?: 0L, expiryTick)
     val liveSample = sample?.takeIf { now - it.receivedElapsedMs in 0..5_000 }
     val batterySample = liveSample?.takeIf { bleReady && it.batteryValid }
+    val powerFault = liveSample?.let { it.powerReported && !it.powerValid } == true
+    val (powerValue, powerUnit) = when {
+        liveSample == null -> "--" to "未上报"
+        powerFault -> "异常" to "0x40"
+        liveSample.powerReported && liveSample.powerValid && liveSample.powerMw != null -> liveSample.formattedPowerMetric()
+        bleReady -> "--" to "待上报"
+        else -> "--" to "未上报"
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -343,11 +350,11 @@ private fun HomeLiveMetrics(graph: AppGraph, bleReady: Boolean) {
                 modifier = Modifier.weight(1f)
             )
             MetricCard(
-                icon = GuardIcons.Radar,
-                label = "事故置信度",
-                value = "${(detector.confidence * 100).toInt()}",
-                unit = "%",
-                accent = GuardOrange,
+                icon = GuardIcons.Power,
+                label = "头盔功率",
+                value = powerValue,
+                unit = powerUnit,
+                accent = if (powerFault) GuardRed else GuardOrange,
                 modifier = Modifier.weight(1f)
             )
         }

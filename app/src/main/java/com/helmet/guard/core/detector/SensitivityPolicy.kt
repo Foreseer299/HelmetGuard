@@ -36,6 +36,19 @@ data class ThresholdSyncPayload(
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
+data class PowerDiagnosticPayload(
+    val deviceName: String,
+    val deviceAddress: String?,
+    val deviceTimestampMs: Long,
+    val capturedAtMs: Long = System.currentTimeMillis(),
+    val ina219Healthy: Boolean,
+    val batteryValid: Boolean,
+    val batteryPercent: Int?,
+    val voltageMv: Int?,
+    val currentMa: Float?,
+    val powerMw: Float?
+)
+
 enum class ThresholdSyncState(val label: String) {
     LOCAL_ACTIVE_RESERVED("本地已生效 · 云端与固件阈值同步接口已预留"),
     SYNCING("正在同步阈值配置…"),
@@ -52,6 +65,7 @@ interface ThresholdSyncGateway {
     suspend fun syncProfile(payload: ThresholdSyncPayload): Boolean
     suspend fun reportFalseAlarm(mode: SensitivityMode, recentFalseAlarms: Int, peakG: Float): SensitivityMode?
     suspend fun fetchRecommendedMode(): SensitivityMode?
+    suspend fun reportPowerHealth(payload: PowerDiagnosticPayload): Boolean = true
 }
 
 class ReservedThresholdSyncGateway(
@@ -97,4 +111,21 @@ class ReservedThresholdSyncGateway(
     }
 
     override suspend fun fetchRecommendedMode(): SensitivityMode? = null
+
+    override suspend fun reportPowerHealth(payload: PowerDiagnosticPayload): Boolean {
+        diagnostics.log(
+            "power",
+            "ina219",
+            "power_health_report",
+            if (payload.ina219Healthy) "OK" else "FAULT",
+            metrics = buildMap {
+                put("batteryValid", if (payload.batteryValid) 1 else 0)
+                payload.batteryPercent?.let { put("batteryPct", it) }
+                payload.voltageMv?.let { put("voltageMv", it) }
+                payload.currentMa?.let { put("currentMa", it) }
+                payload.powerMw?.let { put("powerMw", it) }
+            }
+        )
+        return true
+    }
 }

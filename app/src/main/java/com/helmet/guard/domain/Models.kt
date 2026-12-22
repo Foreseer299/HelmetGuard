@@ -19,10 +19,36 @@ data class TelemetrySample(
     val imuHealthy: Boolean,
     val calibrated: Boolean,
     val batteryValid: Boolean = true,
-    val sequence: Int = 0
+    val sequence: Int = 0,
+    val powerReported: Boolean = false,
+    val powerValid: Boolean = false,
+    val voltageMv: Int? = null,
+    val currentMa: Float? = null,
+    val powerMw: Float? = null
 ) {
     val accelerationG: Float get() = sqrt(ax * ax + ay * ay + az * az)
     val angularSpeedDps: Float get() = sqrt(gx * gx + gy * gy + gz * gz)
+    val voltageV: Float? get() = voltageMv?.let { it / 1000f }
+
+    fun formattedPowerMetric(): Pair<String, String> {
+        val mw = powerMw ?: return "--" to "未上报"
+        if (!powerValid) return "--" to "未上报"
+        val absMw = kotlin.math.abs(mw)
+        return if (absMw >= 1000f) {
+            String.format(java.util.Locale.US, "%.2f", mw / 1000f) to "W"
+        } else {
+            String.format(java.util.Locale.US, "%.0f", mw) to "mW"
+        }
+    }
+
+    fun formattedPowerSummary(): String {
+        val v = voltageV
+        val ma = currentMa
+        val mw = powerMw
+        if (!powerValid || v == null || ma == null || mw == null) return "无有效读数"
+        val (pVal, pUnit) = formattedPowerMetric()
+        return String.format(java.util.Locale.US, "%.3f V · %.1f mA · %s %s", v, ma, pVal, pUnit)
+    }
 
     companion object {
         val STATIC = TelemetrySample(

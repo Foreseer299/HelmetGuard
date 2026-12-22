@@ -48,7 +48,20 @@ class MockTelemetryEngine {
                     }
                 }
             }
-            emit(TelemetrySample(t, baseElapsed + t, baseWall + t, ax, ay, az, gx, gy, gz, roll, pitch, 0f, 88, true, true, sequence = index and 0xff))
+            val simVoltageMv = 3894 - (index / 20)
+            val simCurrentMa = 55.2f + kotlin.math.abs(sin(index / 9f)) * 12.4f + if (index in 48..55 && scenario != MockScenario.NORMAL_RIDE) 38.0f else 0f
+            val simPowerMw = (simVoltageMv * simCurrentMa) / 1000f
+            emit(
+                TelemetrySample(
+                    t, baseElapsed + t, baseWall + t, ax, ay, az, gx, gy, gz, roll, pitch, 0f, 88, true, true,
+                    sequence = index and 0xff,
+                    powerReported = true,
+                    powerValid = true,
+                    voltageMv = simVoltageMv,
+                    currentMa = simCurrentMa,
+                    powerMw = simPowerMw
+                )
+            )
             if (realtime) delay(interval)
         }
     }

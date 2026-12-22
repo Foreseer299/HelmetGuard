@@ -34,7 +34,23 @@ object HelmetProtocol {
     const val CMD_CALIBRATE: Byte = 0x04
     const val CMD_SYNC_TIME: Byte = 0x05
     const val CMD_SET_SENSITIVITY: Byte = 0x06 // Reserved for hardware threshold profile sync
+
+    const val FLAG_IMU_HEALTHY: Int = 0x01
+    const val FLAG_CALIBRATED: Int = 0x02
+    const val FLAG_BATTERY_VALID: Int = 0x04
+    const val FLAG_POWER_VALID: Int = 0x08 // U14 INA219 (0x40) communication OK and no math overflow
 }
+
+data class PowerHeartbeatSnapshot(
+    val deviceTimestampMs: Long,
+    val receivedElapsedMs: Long,
+    val batteryPercent: Int,
+    val batteryValid: Boolean,
+    val powerValid: Boolean,
+    val voltageMv: Int?,
+    val currentMa: Float?,
+    val powerMw: Float?
+)
 
 data class ProtocolFrame(
     val version: Byte,
@@ -122,7 +138,10 @@ class FrameStreamDecoder(private val maximumPayload: Int = 128) {
 
 object HelmetFrameCodec {
     fun telemetry(frame: ProtocolFrame, receivedElapsedMs: Long, receivedAtMs: Long): TelemetrySample? {
-        if (frame.version != HelmetProtocol.VERSION || frame.type != HelmetProtocol.TYPE_TELEMETRY || frame.payload.size != 24) return null
+        val size = frame.payload.size
+        if (frame.version != HelmetProtocol.VERSION || frame.type != HelmetProtocol.TYPE_TELEMETRY ||
+            (size != 24 && size != 28 && size != 30)
+        ) return null
         val b = ByteBuffer.wrap(frame.payload).order(ByteOrder.LITTLE_ENDIAN)
         val deviceTime = b.int.toLong() and 0xffffffffL
         val ax = b.short / 1000f
@@ -136,17 +155,83 @@ object HelmetFrameCodec {
         val yaw = b.short / 10f
         val battery = (b.get().toInt() and 0xff).coerceIn(0, 100)
         val flags = b.get().toInt() and 0xff
+        val hasPowerExtension = size >= 28
+        val powerValid = hasPowerExtension && (flags and HelmetProtocol.FLAG_POWER_VALID != 0)
+        val rawVoltageMv = if (hasPowerExtension) (b.short.toInt() and 0xffff) else null
+        val rawCurrentDeciMa = if (hasPowerExtension) b.short.toInt() else null
+        val rawPowerMw = if (size == 30) b.short.toInt() else null
+        val currentMa = if (powerValid && rawCurrentDeciMa != null) rawCurrentDeciMa / 10f else null
+        val voltageMv = if (powerValid) rawVoltageMv else null
+        val powerMw = when {
+            !powerValid || voltageMv == null || currentMa == null -> null
+            rawPowerMw != null -> rawPowerMw.toFloat()
+            else -> (voltageMv * currentMa) / 1000f
+        }
         return TelemetrySample(
             deviceTime, receivedElapsedMs, receivedAtMs,
             ax, ay, az, gx, gy, gz, roll, pitch, yaw, battery,
-            imuHealthy = flags and 0x01 != 0,
-            calibrated = flags and 0x02 != 0,
-            // Bit 2 is new in firmware 2.0. Legacy firmware remains compatible when it
-            // reports a plausible non-zero percentage.
-            batteryValid = flags and 0x04 != 0 || battery > 0,
-            sequence = frame.sequence
+            imuHealthy = flags and HelmetProtocol.FLAG_IMU_HEALTHY != 0,
+            calibrated = flags and HelmetProtocol.FLAG_CALIBRATED != 0,
+            // Bit 2 is authoritative on 28/30B frames (so USB bench mode with battery unplugged can set bit3=1, bit2=0).
+            // Legacy 24B firmware remains compatible when it reports a non-zero percentage without bit 2.
+            batteryValid = if (hasPowerExtension) {
+                flags and HelmetProtocol.FLAG_BATTERY_VALID != 0
+            } else {
+                flags and HelmetProtocol.FLAG_BATTERY_VALID != 0 || battery > 0
+            },
+            sequence = frame.sequence,
+            powerReported = hasPowerExtension,
+            powerValid = powerValid,
+            voltageMv = voltageMv,
+            currentMa = currentMa,
+            powerMw = powerMw
         )
     }
+
+    /**
+     * Optional 1Hz power/health heartbeat frame (type 0x05, 10 or 12 bytes) for firmware that
+     * prefers keeping 25Hz IMU telemetry at 24 bytes and reporting INA219 at 1Hz separately.
+     */
+    fun powerHeartbeat(frame: ProtocolFrame, receivedElapsedMs: Long): PowerHeartbeatSnapshot? {
+        val size = frame.payload.size
+        if (frame.version != HelmetProtocol.VERSION || frame.type != HelmetProtocol.TYPE_HEARTBEAT ||
+            (size != 10 && size != 12)
+        ) return null
+        val b = ByteBuffer.wrap(frame.payload).order(ByteOrder.LITTLE_ENDIAN)
+        val deviceTime = b.int.toLong() and 0xffffffffL
+        val battery = (b.get().toInt() and 0xff).coerceIn(0, 100)
+        val flags = b.get().toInt() and 0xff
+        val rawVoltageMv = b.short.toInt() and 0xffff
+        val rawCurrentDeciMa = b.short.toInt()
+        val rawPowerMw = if (size == 12) b.short.toInt() else null
+        val powerValid = flags and HelmetProtocol.FLAG_POWER_VALID != 0
+        val voltageMv = if (powerValid) rawVoltageMv else null
+        val currentMa = if (powerValid) rawCurrentDeciMa / 10f else null
+        val powerMw = when {
+            !powerValid || voltageMv == null || currentMa == null -> null
+            rawPowerMw != null -> rawPowerMw.toFloat()
+            else -> (voltageMv * currentMa) / 1000f
+        }
+        return PowerHeartbeatSnapshot(
+            deviceTimestampMs = deviceTime,
+            receivedElapsedMs = receivedElapsedMs,
+            batteryPercent = battery,
+            batteryValid = flags and HelmetProtocol.FLAG_BATTERY_VALID != 0,
+            powerValid = powerValid,
+            voltageMv = voltageMv,
+            currentMa = currentMa,
+            powerMw = powerMw
+        )
+    }
+
+    fun overlayPowerHeartbeat(sample: TelemetrySample, heartbeat: PowerHeartbeatSnapshot): TelemetrySample =
+        if (sample.powerReported) sample else sample.copy(
+            powerReported = true,
+            powerValid = heartbeat.powerValid,
+            voltageMv = heartbeat.voltageMv,
+            currentMa = heartbeat.currentMa,
+            powerMw = heartbeat.powerMw
+        )
 
     fun incident(frame: ProtocolFrame): HardwareIncident? {
         if (frame.version != HelmetProtocol.VERSION || frame.type != HelmetProtocol.TYPE_INCIDENT || frame.payload.size != 16) return null

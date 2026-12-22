@@ -67,6 +67,37 @@
       "sequence": 2,
       "payloadHex": "04",
       "frameHex": "AA 55 01 04 02 01 04 F8"
+    },
+    {
+      "name": "telemetry-ina219-power-28b",
+      "type": 1,
+      "sequence": 42,
+      "payloadHex": "04 03 02 01 64 00 38 FF D4 03 7D 00 1F FF 32 00 78 00 DD FF 84 03 57 0F 36 0F 28 02",
+      "frameHex": "AA 55 01 01 2A 1C 04 03 02 01 64 00 38 FF D4 03 7D 00 1F FF 32 00 78 00 DD FF 84 03 57 0F 36 0F 28 02 4C",
+      "decoded": {
+        "deviceTimestampMs": 16909060,
+        "batteryPercent": 87,
+        "statusFlags": 15,
+        "powerValid": true,
+        "voltageMv": 3894,
+        "currentMa": 55.2,
+        "powerMw": 214.95
+      }
+    },
+    {
+      "name": "heartbeat-ina219-power-10b",
+      "type": 5,
+      "sequence": 44,
+      "payloadHex": "04 03 02 01 57 0F 36 0F 28 02",
+      "frameHex": "AA 55 01 05 2C 0A 04 03 02 01 57 0F 36 0F 28 02 73",
+      "decoded": {
+        "deviceTimestampMs": 16909060,
+        "batteryPercent": 87,
+        "statusFlags": 15,
+        "powerValid": true,
+        "voltageMv": 3894,
+        "currentMa": 55.2
+      }
     }
   ]
 }

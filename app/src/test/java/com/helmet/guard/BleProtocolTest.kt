@@ -117,5 +117,82 @@ class BleProtocolTest {
         assertEquals(false, HelmetProtocol.matchesHelmetName(null))
     }
 
+    @Test fun `extended 28-byte telemetry vector decodes INA219 voltage current and power`() {
+        val raw = hex("AA 55 01 01 2A 1C 04 03 02 01 64 00 38 FF D4 03 7D 00 1F FF 32 00 78 00 DD FF 84 03 57 0F 36 0F 28 02 4C")
+        val frame = FrameStreamDecoder().parse(raw)!!
+        val sample = HelmetFrameCodec.telemetry(frame, 100L, 200L)!!
+        assertTrue(sample.powerReported)
+        assertTrue(sample.powerValid)
+        assertTrue(sample.batteryValid)
+        assertEquals(87, sample.batteryPercent)
+        assertEquals(3894, sample.voltageMv)
+        assertEquals(3.894f, sample.voltageV!!, 0.0001f)
+        assertEquals(55.2f, sample.currentMa!!, 0.01f)
+        assertEquals(214.9488f, sample.powerMw!!, 0.05f)
+        assertEquals("215" to "mW", sample.formattedPowerMetric())
+        assertEquals("3.894 V · 55.2 mA · 215 mW", sample.formattedPowerSummary())
+    }
+
+    @Test fun `extended telemetry supports bench mode without battery and flags INA219 faults`() {
+        fun build28(battery: Int, flags: Int, mv: Int, deciMa: Int): ByteArray =
+            ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(500).putShort(0).putShort(0).putShort(1000)
+                .putShort(0).putShort(0).putShort(0)
+                .putShort(0).putShort(0).putShort(0)
+                .put(battery.toByte()).put(flags.toByte())
+                .putShort(mv.toShort()).putShort(deciMa.toShort())
+                .array()
+
+        // USB bench mode: battery unplugged (bit2=0, battery=50 ignored for batteryValid), INA219 0x40 healthy (bit3=1)
+        val benchFrame = FrameStreamDecoder().parse(HelmetFrameCodec.encode(HelmetProtocol.TYPE_TELEMETRY, 3, build28(50, 0x0B, 4980, 725)))!!
+        val bench = HelmetFrameCodec.telemetry(benchFrame, 10L, 20L)!!
+        assertEquals(false, bench.batteryValid)
+        assertTrue(bench.powerReported)
+        assertTrue(bench.powerValid)
+        assertEquals(4980, bench.voltageMv)
+        assertEquals(72.5f, bench.currentMa!!, 0.01f)
+
+        // INA219 0x40 fault: bit3=0 -> powerReported=true, powerValid=false, readings null
+        val faultFrame = FrameStreamDecoder().parse(HelmetFrameCodec.encode(HelmetProtocol.TYPE_TELEMETRY, 4, build28(0, 0x03, 3894, 552)))!!
+        val fault = HelmetFrameCodec.telemetry(faultFrame, 10L, 20L)!!
+        assertTrue(fault.powerReported)
+        assertEquals(false, fault.powerValid)
+        assertEquals(null, fault.voltageMv)
+        assertEquals(null, fault.currentMa)
+        assertEquals(null, fault.powerMw)
+
+        // 30-byte explicit powerMw >= 1000 mW formats in Watts, and negative current represents charging
+        val explicit30 = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN)
+            .put(build28(92, 0x0F, 4120, -3690))
+            .putShort((-1520).toShort())
+            .array()
+        val chgFrame = FrameStreamDecoder().parse(HelmetFrameCodec.encode(HelmetProtocol.TYPE_TELEMETRY, 5, explicit30))!!
+        val charging = HelmetFrameCodec.telemetry(chgFrame, 10L, 20L)!!
+        assertEquals(-369.0f, charging.currentMa!!, 0.01f)
+        assertEquals(-1520f, charging.powerMw!!, 0.01f)
+        assertEquals("-1.52" to "W", charging.formattedPowerMetric())
+    }
+
+    @Test fun `1Hz power heartbeat vector decodes and overlays legacy 24-byte telemetry`() {
+        val hbFrame = FrameStreamDecoder().parse(
+            hex("AA 55 01 05 2C 0A 04 03 02 01 57 0F 36 0F 28 02 73")
+        )!!
+        val hb = HelmetFrameCodec.powerHeartbeat(hbFrame, 1_000L)!!
+        assertTrue(hb.powerValid)
+        assertEquals(3894, hb.voltageMv)
+        assertEquals(55.2f, hb.currentMa!!, 0.01f)
+
+        val legacyFrame = FrameStreamDecoder().parse(
+            hex("AA 55 01 01 2A 18 04 03 02 01 64 00 38 FF D4 03 7D 00 1F FF 32 00 78 00 DD FF 84 03 57 07 3F")
+        )!!
+        val legacy = HelmetFrameCodec.telemetry(legacyFrame, 1_200L, 2_000L)!!
+        assertEquals(false, legacy.powerReported)
+        val merged = HelmetFrameCodec.overlayPowerHeartbeat(legacy, hb)
+        assertTrue(merged.powerReported)
+        assertTrue(merged.powerValid)
+        assertEquals(3894, merged.voltageMv)
+        assertEquals(55.2f, merged.currentMa!!, 0.01f)
+    }
+
     private fun hex(value: String): ByteArray = value.trim().split(Regex("\\s+")).map { it.toInt(16).toByte() }.toByteArray()
 }
